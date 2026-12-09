@@ -53,6 +53,19 @@
   function only set a flag, so the OS watches stayed open until the next file
   event, and every watcher restart (`server_info {refresh: true}`) left a
   full set behind. They are now closed at once.
+- **Asking for a browser profile that is not configured** said only
+  "Unknown loginAs". The error now gives the `browser.profiles` entry to add,
+  the file it goes in, the `.env` variables it needs and the `reset_login`
+  call that loads it.
+- **A login whose `${ENV_VAR}` was not set** launched the browser, ran the
+  login twice and blamed `browser.login` whatever the profile. It is now
+  refused before the browser starts, naming the profile and the variables,
+  and is not remembered as a failed login.
+- **The workspace `.env` was read once at startup**, so credentials added for
+  a new profile needed a server restart although `reset_login` said none was
+  needed. `reset_login` and `server_info {refresh: true}` re-read it; values
+  the `.env` set earlier are updated, real environment variables are never
+  overridden.
 
 ## 3.2.0 — 2026-12-08
 

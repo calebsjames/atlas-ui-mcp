@@ -344,14 +344,43 @@ export class BrowserSession {
         },
       });
       throw new Error(
-        `Unknown loginAs "${name}". ` +
-          (known.length
-            ? `Configured browser.profiles: ${known.join(", ")}.`
-            : "No browser.profiles are configured in .atlas-ui.json.") +
-          " Omit loginAs for the default browser.login."
+        `No browser profile named "${name}". To sign in as it, add the entry to ${path.join(this.workspaceRoot, ".atlas-ui.json")} ` +
+          `(the same shape as browser.login): ${example} and put that account's credentials in ` +
+          `${path.join(this.workspaceRoot, ".env")} as ${VAR}_EMAIL / ${VAR}_PASSWORD (or in the MCP server's env). ` +
+          `Then call reset_login {"loginAs":"${name}"}: it re-reads both files, no restart. ` +
+          (known.length ? `Configured profiles: ${known.join(", ")}` : "No profiles are configured") +
+          (this.config.login ? "; the default login (omit loginAs) is configured." : "; no default browser.login is configured either.")
       );
     }
     return login;
+  }
+
+  /**
+   * Refuse a login whose `${ENV_VAR}` references cannot be filled, before a
+   * browser is launched for it. Not remembered as a failed login: once the
+   * variables exist, the next call signs in.
+   */
+  private assertLoginEnv(name: string): void {
+    const login = this.loginFor(name);
+    if (!login) return;
+    const missing = new Set<string>();
+    for (const action of login.actions ?? []) {
+      const text = (action as FlowAction).text;
+      if (typeof text !== "string") continue;
+      for (const m of text.matchAll(/\$\{([A-Za-z0-9_]+)\}/g)) {
+        if (process.env[m[1]] == null) missing.add(m[1]);
+      }
+    }
+    if (!missing.size) return;
+    const where = name === DEFAULT_PROFILE ? "browser.login" : `browser.profiles.${name}`;
+    const vars = [...missing];
+    throw new Error(
+      `${where} needs the environment variable${vars.length > 1 ? "s" : ""} ${vars.join(", ")}, ` +
+        `${vars.length > 1 ? "which are" : "which is"} not set. Add ${vars.length > 1 ? "them" : "it"} to ` +
+        `${path.join(this.workspaceRoot, ".env")} (or to the MCP server's env), then call reset_login` +
+        `${name === DEFAULT_PROFILE ? "" : ` {"loginAs":"${name}"}`}: it re-reads the .env file, no restart. ` +
+        'Public pages are still checkable: pass "public": true to skip login.'
+    );
   }
 
   private profile(name = DEFAULT_PROFILE): Profile {
@@ -415,6 +444,7 @@ export class BrowserSession {
     opts: EnsurePageOptions = {}
   ): Promise<{ page: Page; diag: DiagBuffers; profile: Profile }> {
     const p = this.profile(opts.loginAs);
+    if ((opts.requireAuth || opts.loginAs) && !p.loggedIn && !p.loginError) this.assertLoginEnv(p.name);
     await this.ensureContext(p);
     await this.retirePage(p);
     await this.openPage(p, opts.viewport);
@@ -1654,7 +1684,7 @@ function resolveSecrets(action: FlowAction): FlowAction {
   const text = action.text.replace(/\$\{([A-Za-z0-9_]+)\}/g, (_m, name) => {
     const v = process.env[name];
     if (v == null) {
-      throw new Error(`browser.login references env var \${${name}}, but it is not set.`);
+      throw new Error(`The login configuration references env var \${${name}}, but it is not set.`);
     }
     return v;
   });

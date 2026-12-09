@@ -125,7 +125,7 @@ const VIEWPORT_SCHEMA = {
 const LOGIN_AS_SCHEMA = {
   type: "string",
   description:
-    "Log in as a named browser.profiles entry from .atlas-ui.json (another role) instead of the default browser.login. Each profile has its own browser context and logs in once.",
+    "Log in as a named browser.profiles entry from .atlas-ui.json (another role) instead of the default browser.login. Each profile has its own browser context and logs in once. server_info lists the configured profiles; a name that is not configured fails with the exact entry to add (and the .env variables it needs). After adding one, call reset_login with this loginAs: config and .env are re-read, no restart.",
 };
 const MEASURE_SCHEMA = {
   type: "array",

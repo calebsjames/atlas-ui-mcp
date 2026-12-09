@@ -1,4 +1,5 @@
 import { loadConfig } from "../config/configLoader.js";
+import { loadDotEnvFiles } from "../config/dotenv.js";
 import type { ToolContext } from "../server/dispatch.js";
 
 /**
@@ -34,6 +35,9 @@ export async function resetLogin(
   // targets/aliases feed the scanner, which is deliberately left untouched.
   let configReloaded = false;
   try {
+    // Credentials live in the workspace .env (a worktree falls back to the
+    // configured checkout's): re-read it, so a profile added after startup works.
+    loadDotEnvFiles([ctx.workspaceRoot, ...(ctx.configuredRoot ? [ctx.configuredRoot] : [])]);
     const fresh = await loadConfig(ctx.workspaceRoot, ctx.configuredRoot);
     ctx.browserConfig = fresh.browser || {};
     if (ctx.applyBrowserConfig) ctx.applyBrowserConfig(ctx.browserConfig);

@@ -5,6 +5,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import type { ToolContext } from "../server/dispatch.js";
 import { loadConfig } from "../config/configLoader.js";
+import { loadDotEnvFiles } from "../config/dotenv.js";
 import { ComponentScanner } from "../scanner/componentScanner.js";
 import { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import { ensureCatalog, countByLayer } from "./shared.js";
@@ -131,6 +132,9 @@ export async function serverInfo(args: { refresh?: boolean }, ctx: ToolContext):
 async function refresh(ctx: ToolContext): Promise<NonNullable<ServerInfo["refreshed"]>> {
   const start = Date.now();
   try {
+    // Credentials live in the workspace .env (a worktree falls back to the
+    // configured checkout's): re-read it, so a profile added after startup works.
+    loadDotEnvFiles([ctx.workspaceRoot, ...(ctx.configuredRoot ? [ctx.configuredRoot] : [])]);
     const config = await loadConfig(ctx.workspaceRoot, ctx.configuredRoot);
     ctx.config = config;
     ctx.browserConfig = config.browser || {};

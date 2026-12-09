@@ -485,7 +485,34 @@ If your app is behind a login, add a `login` block. The session authenticates **
 | `successSelector` | Wait for this to confirm login succeeded (e.g. a "Logout" link). |
 | `successUrlIncludes` | Or confirm the URL changed to include this substring. |
 
-The env vars must be visible to the MCP server process (set them in the `env` block of your `mcp.json` server entry). A login that fails is tried once more at once, on a fresh browser context (no cookies, no storage): a profile's stale half-signed-in state, where the app skips or breaks its login form, is the usual cause. When that fails too, authed calls refuse with the error (which says it was tried twice) until `reset_login`, rather than silently running unauthenticated; public calls are unaffected. Filled values are reported by length, so credentials never appear in tool output.
+The env vars must be visible to the MCP server process: put them in the workspace's `.env` (git-ignored; read at startup and again by `reset_login` and `server_info {refresh: true}`, so a value added or changed later needs no restart; a variable from the real environment is never overridden), or set them in the `env` block of your `mcp.json` server entry. A login whose variables are not set is refused before the browser starts, naming them.
+
+#### Other roles (`browser.profiles` + `loginAs`)
+
+One entry per extra account, the same shape as `login`:
+
+```jsonc
+{
+  "browser": {
+    "login": { /* the default account */ },
+    "profiles": {
+      "viewer": {
+        "url": "/login",
+        "actions": [
+          { "type": "fill", "selector": "#email", "text": "${VIEWER_EMAIL}" },
+          { "type": "fill", "selector": "#password", "text": "${VIEWER_PASSWORD}" },
+          { "type": "click", "selector": "button[type=submit]" }
+        ],
+        "successSelector": "text=Logout"
+      }
+    }
+  }
+}
+```
+
+Add `VIEWER_EMAIL` / `VIEWER_PASSWORD` to `.env`, call `reset_login {"loginAs": "viewer"}`, then pass `"loginAs": "viewer"` on any browser tool. `server_info` lists the configured profiles and who each signs in as. Asking for a profile that is not configured fails with the entry to add and the file to add it to. The accounts themselves are yours to create: the server only types what the configuration names.
+
+ A login that fails is tried once more at once, on a fresh browser context (no cookies, no storage): a profile's stale half-signed-in state, where the app skips or breaks its login form, is the usual cause. When that fails too, authed calls refuse with the error (which says it was tried twice) until `reset_login`, rather than silently running unauthenticated; public calls are unaffected. Filled values are reported by length, so credentials never appear in tool output.
 
 #### Automatic re-login
 
