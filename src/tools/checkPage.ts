@@ -1,8 +1,10 @@
 import type { BrowserSession } from "../browser/session.js";
+import type { RouteMapEntry } from "./getRouteMap.js";
 import { captureResponse, diagnostics, type McpContentResult } from "../browser/response.js";
 import { toAbsoluteUrl } from "../util.js";
 import type { WaitUntil } from "../browser/quiet.js";
 import type { ApiMock } from "../browser/types.js";
+import { publicUrlCheck } from "../browser/resolveRoute.js";
 
 /**
  * The "did my change break anything" workhorse. Navigate to a URL (absolute,
@@ -22,11 +24,15 @@ export async function checkPage(
     mockApi?: ApiMock[];
     captureBodies?: string[];
   },
-  session: BrowserSession
+  session: BrowserSession,
+  /** The route map, when available: a public page bounced to the login page is no signed-out signal. */
+  routes?: () => Promise<RouteMapEntry[]>
 ): Promise<McpContentResult> {
   const url = toAbsoluteUrl(session.baseUrl, args.url);
+  const isPublicUrl = routes ? publicUrlCheck(await routes().catch(() => [])) : undefined;
 
   const capture = await session.capture(url, {
+    ...(isPublicUrl ? { isPublicUrl } : {}),
     label: "check",
     fullPage: args.fullPage,
     settleMs: args.settleMs,

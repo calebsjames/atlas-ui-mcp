@@ -241,7 +241,8 @@ const HANDLERS: Record<string, ToolHandler> = {
         mockApi: args?.mockApi as ApiMock[] | undefined,
         captureBodies: args?.captureBodies as string[] | undefined,
       },
-      ctx.browser
+      ctx.browser,
+      () => getRouteMap(ctx.routeAnalyzer, ctx.scanner, ctx.cache)
     ),
 
   verify_data_flow: (args, ctx) =>

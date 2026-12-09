@@ -104,6 +104,20 @@ function findSection(c: ViewContainer, t: { child?: string; sectionId?: string }
 }
 
 /**
+ * The sections a page's view multiplexer exposes, with how each is reached —
+ * for saying which sections CAN be revealed when one cannot. Empty when the
+ * page has no multiplexer or can't be read.
+ */
+export async function listSections(pagePath: string, pageName: string): Promise<Array<{ id: string; reachedBy: string }>> {
+  try {
+    const source = await fs.readFile(pagePath, "utf-8");
+    return extractViewContainer(source, pageName, pagePath)?.sections.map((s) => ({ id: s.id, reachedBy: s.reachedBy })) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/**
  * The section ids a page's view multiplexer exposes — for the "no such
  * section" error. Empty when the page has no multiplexer or can't be read.
  */
@@ -132,12 +146,25 @@ function fromSection(c: ViewContainer, section: Section): SectionReveal {
       applied: true,
     };
   }
-  if (section.activator) {
+  const clicks = section.activators ?? (section.activator ? [section.activator] : undefined);
+  if (clicks?.length) {
+    const inferred = clicks.some((c) => c.inferred);
     return {
       ...base,
       via: "click",
-      actions: [{ type: "click", selector: section.activator.selector }],
+      actions: clicks.map((c) => ({
+        type: "click" as const,
+        selector: c.selector,
+        revealOf: { section: section.id, ...(c.inferred ? { inferred: true } : {}) },
+      })),
       applied: true,
+      ...(inferred
+        ? {
+            note:
+              `Section "${section.id}" is switched by a child component's event (${clicks.filter((c) => c.inferred).map((c) => c.via).join("; ")}); ` +
+              "the reveal clicks the control whose label reads like the section's value — inferred, not read off the control.",
+          }
+        : {}),
     };
   }
   return {

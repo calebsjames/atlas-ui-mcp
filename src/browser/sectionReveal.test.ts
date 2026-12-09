@@ -88,7 +88,7 @@ test("Vue click reveal — by child component and by section id", async () => {
     const byChild = await planSectionReveal(p, "HomeShell", { child: "BuildSheetsList" });
     assert.equal(byChild?.via, "click");
     assert.equal(byChild?.applied, true);
-    assert.deepEqual(byChild?.actions, [{ type: "click", selector: '[data-testid="tab-bs"]' }]);
+    assert.deepEqual(byChild?.actions, [{ type: "click", selector: '[data-testid="tab-bs"]', revealOf: { section: "build-sheets" } }]);
     assert.equal(byChild?.section, "build-sheets");
 
     const byId = await planSectionReveal(p, "HomeShell", { sectionId: "prescriptions" });
@@ -110,7 +110,7 @@ test("React click reveal", async () => {
   await withFile("ReactShell.tsx", REACT_CLICK, async (p) => {
     const plan = await planSectionReveal(p, "ReactShell", { child: "History" });
     assert.equal(plan?.via, "click");
-    assert.deepEqual(plan?.actions, [{ type: "click", selector: '[data-testid="tab-hist"]' }]);
+    assert.deepEqual(plan?.actions, [{ type: "click", selector: '[data-testid="tab-hist"]', revealOf: { section: "history" } }]);
   });
 });
 

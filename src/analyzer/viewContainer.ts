@@ -24,6 +24,14 @@ export interface SectionActivator {
   selector: string;
   /** Human label (visible text / aria-label), when available. */
   label?: string;
+  /**
+   * The selector was inferred, not read off a control: the variable is set
+   * from a child component's event (`via`), so the control is in that child
+   * and is assumed to read like the section's value.
+   */
+  inferred?: true;
+  /** For an inferred activator: the child component and event that set the variable, e.g. "SectionTabs @tab-change → handleTabChange". */
+  via?: string;
 }
 
 /** One sub-view multiplexed by the container's selector variable. */
@@ -49,6 +57,12 @@ export interface Section {
   alsoRenders?: string[];
   /** The control that switches to this section, when statically identifiable. */
   activator?: SectionActivator;
+  /**
+   * A compound section's clicks, in order — the coarser switch first (the
+   * variable with fewer values: the rail before its tabs), since switching
+   * it usually resets the finer one.
+   */
+  activators?: SectionActivator[];
 }
 
 /** A component that multiplexes sub-views off one state variable. */

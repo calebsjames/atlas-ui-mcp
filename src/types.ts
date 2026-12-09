@@ -96,6 +96,12 @@ export interface BrowserConfig {
    * once. Set false to get the signed-out page back as-is.
    */
   autoRelogin?: boolean;
+  /**
+   * How long a call waits for the browser while another call holds it
+   * (default 120000). Calls to one server share one browser and run one at a
+   * time; past this wait the call fails with a "browser is busy" error.
+   */
+  busyTimeoutMs?: number;
 }
 
 /**

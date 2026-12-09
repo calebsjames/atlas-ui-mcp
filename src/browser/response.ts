@@ -31,6 +31,8 @@ export function captureResponse(
 export function diagnostics(capture: CaptureResult) {
   return {
     title: capture.title,
+    // Where the page ended (after redirects and actions), when it differs from where it was sent.
+    ...(capture.finalUrl && capture.finalUrl !== capture.url ? { finalUrl: capture.finalUrl } : {}),
     clean: capture.clean,
     durationMs: capture.durationMs,
     counts: {

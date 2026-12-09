@@ -3,7 +3,8 @@ import type { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import type { ComponentScanner } from "../scanner/componentScanner.js";
 import type { CacheManager } from "../cache/cacheManager.js";
 import type { BrowserConfig } from "../types.js";
-import { resolveRoute } from "../browser/resolveRoute.js";
+import { publicUrlCheck, resolveRoute } from "../browser/resolveRoute.js";
+import { getRouteMap } from "./getRouteMap.js";
 import { runAction } from "../browser/actions.js";
 import type { FlowAction } from "../browser/types.js";
 import { ensureCatalog, findByLayers, RENDERABLE_LAYERS } from "./shared.js";
@@ -59,6 +60,7 @@ export async function inspectRenderedPage(
         section: args.section,
         params: args.params,
         defaultParams: browserConfig.routeParams,
+        account: () => session.accountContext(args.loginAs),
       },
       routeAnalyzer,
       scanner,
@@ -73,7 +75,8 @@ export async function inspectRenderedPage(
   // Make sure the catalog (and its name index) is built before we match names.
   await ensureCatalog(scanner, cache);
 
-  const rendered = await session.withPage(async (page) => {
+  const isPublicUrl = publicUrlCheck(await getRouteMap(routeAnalyzer, scanner, cache));
+  const { result: rendered, signedInAs, ...relogin } = await session.withPageDetailed(async (page) => {
     try {
       await session.navigate(page, url);
     } catch (err) {
@@ -154,7 +157,7 @@ export async function inspectRenderedPage(
       if (sawVue) return { framework: "vue", counts: vueCounts };
       return { framework: "unknown", counts: {} };
     });
-  }, { loginAs: args.loginAs, viewport: args.viewport });
+  }, { loginAs: args.loginAs, viewport: args.viewport, isPublicUrl });
 
   // Match each detected name against the catalog so the agent gets source files.
   const mounted: Array<{ name: string; count: number; relativePath: string; architectureLayer: string }> = [];
@@ -195,8 +198,8 @@ export async function inspectRenderedPage(
     framework: rendered.framework,
     mounted,
     unmatched,
-    signedInAs: session.signedInAs(args.loginAs),
-    ...session.reloginInfo(args.loginAs),
+    signedInAs,
+    ...relogin,
   };
 
   if (rendered.framework === "unknown" || Object.keys(rendered.counts).length === 0) {

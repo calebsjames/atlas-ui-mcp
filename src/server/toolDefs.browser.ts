@@ -20,6 +20,7 @@ const ACTION_ITEM_SCHEMA = {
       description:
         'CSS or Playwright selector, e.g. "#email", "text=Submit", "role=button[name=\\"Save\\"]". ' +
         "Visible matches are preferred automatically — hidden duplicates (responsive variants) are skipped, so no `:visible` suffix is needed. " +
+        'A trailing `>> nth=N` counts VISIBLE matches from 0 (`button:has-text(\\"Book Now\\") >> nth=1` is the second Book Now on screen; `nth=-1` the last); an `nth` in the middle of a chain is Playwright\'s own. ' +
         'A click/fill/select/check that times out on a disabled target says so: for `aria-disabled="true"` the error names the alternative ' +
         '({"type": "press", "selector": …, "key": "Space"} — press does not wait for enabled), or the control is disabled by design and that is the finding.',
     },
@@ -27,6 +28,7 @@ const ACTION_ITEM_SCHEMA = {
       type: "string",
       description:
         'Optional row/card scoping: restrict `selector` to the innermost container that also contains this TEXT — e.g. selector "button:has-text(\\"Open Kit\\")" with within "RK-003" clicks that row\'s button, no container CSS needed. ' +
+        "When more than one container holds the text and a visible match (a featured card that LISTS another card's title), the one whose own label is the text wins: its aria-label, then a heading/label/th in it that is exactly the text, then text that starts with it, then any element that is exactly it, then a substring; a tie fails listing the candidates instead of clicking the first. `performed` names the container used (and the ones passed over). " +
         '`selector` may be any CSS or Playwright selector here ("text=Open Kit", "role=button[name=\\"Delete\\"]", "button >> nth=0"). ' +
         '`within` is text, not a selector ("text=RK-003" is read as the text RK-003); to scope by a container selector instead, write it with an engine prefix or a >> chain: "css=tr.selected", "tr:has-text(\\"RK-003\\") >> nth=0".',
     },
@@ -116,7 +118,7 @@ const CAPTURE_BODIES_SCHEMA = {
 const VIEWPORT_SCHEMA = {
   type: "object",
   description:
-    'Viewport for THIS call only, e.g. {"width": 375, "height": 812} for a phone breakpoint. The next call gets the configured default.',
+    'Viewport for THIS call only, e.g. {"width": 375, "height": 812} for a phone breakpoint. The next call gets the configured default. After a resize the page is given time to re-lay out (two frames, then until the DOM is still for 300 ms, at most 1.5 s) before anything is measured.',
   properties: { width: { type: "number" }, height: { type: "number" } },
   required: ["width", "height"],
 };
@@ -129,7 +131,7 @@ const MEASURE_SCHEMA = {
   type: "array",
   items: { type: "string" },
   description:
-    "Selectors to MEASURE (read-only) after the page settles: bounding box, scroll/client sizes, horizontal overflow, default computed styles; plus page-level horizontal overflow. Returned as `measurements`.",
+    "Selectors to MEASURE (read-only) after the page settles: bounding box, scroll/client sizes, horizontal overflow, default computed styles; plus page-level horizontal overflow (when html/body clip it with `overflow-x: hidden|clip`, `page.clippedX` says which and overflow means a visible element is cut off at the right edge, named in `overflowingElements`). Returned as `measurements`.",
 };
 
 // How a navigation decides it is done — shared by check_page and capture_flow.
@@ -173,7 +175,7 @@ export const BROWSER_TOOLS = [
         params: {
           type: "object",
           description:
-            'Values for dynamic route segments, e.g. {"id": "123"}. If omitted, sensible placeholders are guessed.',
+            'Values for dynamic route segments, e.g. {"id": "123"}. If omitted, a segment the signed-in account\'s own page carries (where its login landed, e.g. `/coach/:id` with loginAs a coach) is filled from it (`resolved.accountParams`), then browser.routeParams, then a placeholder is guessed (`resolved.guessedParams`, with a note). A modal or tab reached through an ancestor prefers a page that needs no guessed id, a page that opens the record from a `?openId=`-style query (`mountPath[].opensByQuery`), and the role\'s own page.',
         },
         fullPage: {
           type: "boolean",
@@ -281,7 +283,7 @@ export const BROWSER_TOOLS = [
   {
     name: "capture_flow",
     description:
-      "Drive a multi-step user flow against a SINGLE persistent page and screenshot each step. Each step can navigate (component/route/url/section) and/or run interactions (click, fill, select, press, check, hover, waitFor, scroll, wait, and the read-only measure) — so you can log in, fill a form, submit, and verify the next screen as one flow. Each call opens a FRESH page (auth carries over; a previous call's open modal does not); `viewport` and `loginAs` (a browser.profiles role) apply to the whole flow, and a step's `viewport` resizes mid-flow. State (cookies, form values, SPA route) carries across steps. Each step reports the API calls it triggered ({method, path, status}) so you can confirm a click actually fired its mutation. Actions include `drag` (real pointer drag: sliders, sortable lists, HTML5 drag-and-drop) and `upload` (file inputs and file-chooser buttons; a bundled JPEG/PNG/MP4 when no `files` are given). `mockApi` stubs API responses for the whole flow (e.g. an endpoint the server doesn't have yet; a stub can read its body from a file with `jsonFile`). `captureBodies` (opt-in) adds the response body of the API calls you name to each step's `apiCalls` (`responseBody`), so a stub can copy the real shape. The result's `signedInAs` says which account the browser used (login email + the app's own user, roles, impersonation). If the session had expired when the flow started, it signs in again once and restarts from its first step (`reloggedIn: true`, `reloginReason`). If the login works but the page still looks signed out (typically a role without access to those calls), the result comes back complete with `stillSignedOut: true` and a `warning`, and that session does not sign in again for it until reset_login. A click that times out on a disabled control says so and names the alternative; `within` works with Playwright-syntax selectors. Aggregates diagnostics into a single pass/fail; on a failed action it screenshots the broken state and stops. Requires the dev server to be running.",
+      "Drive a multi-step user flow against a SINGLE persistent page and screenshot each step. Each step can navigate (component/route/url/section) and/or run interactions (click, fill, select, press, check, hover, waitFor, scroll, wait, and the read-only measure) — so you can log in, fill a form, submit, and verify the next screen as one flow. Each call opens a FRESH page (auth carries over; a previous call's open modal does not); `viewport` and `loginAs` (a browser.profiles role) apply to the whole flow, and a step's `viewport` resizes mid-flow. State (cookies, form values, SPA route) carries across steps. Each step reports the API calls it triggered ({method, path, status}) so you can confirm a click actually fired its mutation. Actions include `drag` (real pointer drag: sliders, sortable lists, HTML5 drag-and-drop) and `upload` (file inputs and file-chooser buttons; a bundled JPEG/PNG/MP4 when no `files` are given). `mockApi` stubs API responses for the whole flow (e.g. an endpoint the server doesn't have yet; a stub can read its body from a file with `jsonFile`). `captureBodies` (opt-in) adds the response body of the API calls you name to each step's `apiCalls` (`responseBody`), so a stub can copy the real shape. The result's `signedInAs` says which account the browser used (login email + the app's own user, roles, impersonation). If the session had expired when the flow started, it signs in again once and restarts from its first step (`reloggedIn: true`, `reloginReason`). If the login works but the page still looks signed out (typically a role without access to those calls), the result comes back complete with `stillSignedOut: true` and a `warning`, and that session does not sign in again for it until reset_login. A click that times out on a disabled control says so and names the alternative; `within` works with Playwright-syntax selectors. Every step reports `finalUrl`, the page's location when the step ended (after a redirect, a router.replace, a click that changed the URL). A step's `section` that cannot be revealed is a step `warning` (also in the top-level `warnings`) naming the sections that can be — the step then shows the page's default section; a guessed route id is a warning too. Aggregates diagnostics into a single pass/fail; on a failed action it screenshots the broken state and stops. Calls to one server share one browser and run one at a time: a call waits for the one in progress (up to browser.busyTimeoutMs, default 120 s, then fails with \"the browser is busy\"). Requires the dev server to be running.",
     inputSchema: {
       type: "object",
       properties: {
@@ -336,7 +338,7 @@ export const BROWSER_TOOLS = [
   {
     name: "reset_login",
     description:
-      "Recover the browser's authenticated session in-place: re-reads .atlas-ui.json (so a browser.login block added or fixed after server startup takes effect — no restart needed), clears cookies/storage and any stuck login error, then (by default) re-runs the configured login flow immediately. Use this when authed runtime tools (render_component/check_page/capture_flow on protected routes) start failing with a login error, or right after adding/changing browser.login config. An expired session no longer needs it: an authed call that finds the session signed out signs in again once by itself and reports `reloggedIn: true`; call reset_login when a call fails with 'the automatic re-login failed', or when a result carries `stillSignedOut: true` and you believe the session (not the account's access) is the problem — reset_login also re-enables automatic re-login for that profile. No-op with a note if no browser.login is configured even after the re-read. Public routes never need this; pass \"public\": true on those tools to skip login entirely.",
+      "Recover the browser's authenticated session in-place: re-reads .atlas-ui.json (so a browser.login block added or fixed after server startup takes effect — no restart needed), clears cookies/storage and any stuck login error, then (by default) re-runs the configured login flow immediately. Use this when authed runtime tools (render_component/check_page/capture_flow on protected routes) start failing with a login error, or right after adding/changing browser.login config. An expired session no longer needs it: an authed call that finds the session signed out signs in again once by itself and reports `reloggedIn: true`; call reset_login when a call fails with 'the automatic re-login failed' or 'Login … is unavailable' (a login that failed twice, the second time on a fresh browser context), or when a result carries `stillSignedOut: true` and you believe the session (not the account's access) is the problem — reset_login also re-enables automatic re-login for that profile. Ending on the login page from the app's root `/` or from a page the route map marks public is not treated as signed out. It waits for a browser call in progress rather than closing its page. No-op with a note if no browser.login is configured even after the re-read. Public routes never need this; pass \"public\": true on those tools to skip login entirely.",
     inputSchema: {
       type: "object",
       properties: {

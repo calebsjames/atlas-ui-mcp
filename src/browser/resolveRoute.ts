@@ -12,8 +12,15 @@ import {
   ROUTE_OWNER_LAYERS,
 } from "../tools/shared.js";
 import { captureFlowSkeleton, planMountPath, type MountHop } from "./mountPath.js";
-import { listSectionIds, planSectionReveal } from "./sectionReveal.js";
+import { listSectionIds, listSections, planSectionReveal } from "./sectionReveal.js";
 import { toAbsoluteUrl } from "../util.js";
+
+/** The signed-in account a route's id segments can be filled from (BrowserSession.accountContext). */
+export interface AccountContext {
+  /** Where the account's login landed, e.g. `/coach/7f3a…` — its own page, with its own id in the path. */
+  landingUrl?: string;
+  userId?: string;
+}
 
 export interface ResolvedRoute {
   url: string;
@@ -24,6 +31,8 @@ export interface ResolvedRoute {
   filledParams: Record<string, string>;
   /** Dynamic segments we had to guess a value for (no param supplied). */
   guessedParams: string[];
+  /** Dynamic segments filled from the signed-in account's own page (where its login landed). */
+  accountParams?: string[];
   /**
    * Interactions to run AFTER navigating to reveal a section that a click
    * switches to (not URL-addressable). The runtime tools run these before they
@@ -48,6 +57,8 @@ export interface ResolvedRoute {
     /** Whether we auto-revealed (query appended or revealActions attached). */
     applied: boolean;
     note?: string;
+    /** When not applied: the page's sections and how each is reached, so a caller can say which ones it could reveal. */
+    sections?: Array<{ id: string; reachedBy: string }>;
   };
   /**
    * Set when no route renders the component directly: the path from the
@@ -77,13 +88,23 @@ export async function resolveRoute(
     defaultParams?: Record<string, string>;
     /** Path substring disambiguating a component name declared in several files. */
     file?: string;
+    /**
+     * The signed-in account, asked for only when a dynamic segment has no
+     * value in `params`: the segment is then filled from the account's
+     * landing URL when that URL is the same page (same static segments before
+     * it). Omit for a public call. Order: params, the account, defaultParams,
+     * a placeholder guess.
+     */
+    account?: () => Promise<AccountContext | undefined>;
   },
   routeAnalyzer: RouteAnalyzer,
   scanner: ComponentScanner,
   cache: CacheManager
 ): Promise<ResolvedRoute> {
   const routes = await getRouteMap(routeAnalyzer, scanner, cache);
-  const params = { ...opts.defaultParams, ...opts.params };
+  const params = { ...opts.params };
+  const filler = segmentFiller(opts.baseUrl, params, opts.defaultParams ?? {}, opts.account);
+  const fill = filler.fill;
 
   let match: RouteMapEntry | undefined;
   if (opts.route) {
@@ -93,7 +114,7 @@ export async function resolveRoute(
       routes.find((r) => r.path.replace(/^\//, "") === opts.route!.replace(/^\//, ""));
     if (!match) {
       // Raw path the agent wants to hit directly, even if not in the catalog.
-      const { url, filled, guessed } = fillSegments(opts.baseUrl, opts.route, params);
+      const { url, filled, guessed, fromAccount } = await fill(opts.route);
       return {
         url,
         routePath: opts.route,
@@ -101,6 +122,7 @@ export async function resolveRoute(
         isProtected: false,
         filledParams: filled,
         guessedParams: guessed,
+        ...(fromAccount.length ? { accountParams: fromAccount } : {}),
       };
     }
   }
@@ -111,13 +133,13 @@ export async function resolveRoute(
     // short name ("Home") grab whichever page contained it.
     match = routes.find((r) => r.component.toLowerCase() === wanted);
     if (!match) {
-      return resolveViaMountPath(opts, params, routes, scanner, cache);
+      return resolveViaMountPath(opts, filler, routes, scanner, cache);
     }
   } else if (!match) {
     throw new Error('Provide either "component" or "route".');
   }
 
-  const { url, filled, guessed } = fillSegments(opts.baseUrl, match.path, params);
+  const { url, filled, guessed, fromAccount } = await fill(match.path);
 
   const reveal =
     opts.section != null
@@ -134,34 +156,114 @@ export async function resolveRoute(
     isProtected: match.isProtected,
     filledParams: filled,
     guessedParams: guessed,
+    ...(fromAccount.length ? { accountParams: fromAccount } : {}),
     ...(revealActions ? { revealActions } : {}),
     ...(viewSection ? { viewSection } : {}),
   };
 }
 
-/** Replace `:segment` / `[segment]` placeholders with concrete values. */
-function fillSegments(
+/** One filled route path. */
+interface FilledPath {
+  url: string;
+  filled: Record<string, string>;
+  guessed: string[];
+  /** Segments taken from the signed-in account's landing URL. */
+  fromAccount: string[];
+}
+
+/** A dynamic route segment: `:name`, `:name?` or `[name]`. */
+const DYNAMIC_SEGMENT = /^:([A-Za-z0-9_]+)\??$|^\[([A-Za-z0-9_]+)\]$/;
+
+/**
+ * Fill a route's dynamic segments, in order of trust: the call's `params`;
+ * the signed-in account's own page (its login's landing URL, when it is the
+ * same page: every static segment before this one matches, and at least one
+ * does); `defaultParams` (browser.routeParams); a placeholder guess ("1" for
+ * an id-like name, else "sample"). The account is asked for once, and only
+ * when a segment has no param.
+ */
+function segmentFiller(
   baseUrl: string,
-  routePath: string,
-  params: Record<string, string>
-): { url: string; filled: Record<string, string>; guessed: string[] } {
-  const filled: Record<string, string> = {};
-  const guessed: string[] = [];
-
-  const replaced = routePath.replace(/:([A-Za-z0-9_]+)|\[([A-Za-z0-9_]+)\]/g, (_m, a, b) => {
-    const name = a || b;
-    if (params[name] != null) {
-      filled[name] = params[name];
-      return params[name];
+  params: Record<string, string>,
+  defaults: Record<string, string>,
+  account?: () => Promise<AccountContext | undefined>
+): SegmentFiller {
+  let ctxPromise: Promise<AccountContext | undefined> | undefined;
+  // A failed sign-in (or a session without one) just means no account values: guess as before.
+  const accountCtx = () =>
+    (ctxPromise ??= account ? Promise.resolve().then(account).catch(() => undefined) : Promise.resolve(undefined));
+  const landingSegments = async () => {
+    const ctx = await accountCtx();
+    if (!ctx?.landingUrl) return undefined;
+    try {
+      return new URL(ctx.landingUrl).pathname.split("/");
+    } catch {
+      return undefined;
     }
-    // Sensible guess so the page at least renders; id-like → "1", else "sample".
-    const guess = /id$/i.test(name) ? "1" : "sample";
-    guessed.push(name);
-    filled[name] = guess;
-    return guess;
-  });
+  };
 
-  return { url: toAbsoluteUrl(baseUrl, replaced), filled, guessed };
+  const fill = async (routePath: string): Promise<FilledPath> => {
+    const segs = routePath.split("/");
+    const needsAccount = segs.some((seg) => {
+      const m = DYNAMIC_SEGMENT.exec(seg);
+      return m && params[m[1] || m[2]] == null;
+    });
+    const land = needsAccount && account ? await landingSegments() : undefined;
+    const filled: Record<string, string> = {};
+    const guessed: string[] = [];
+    const fromAccount: string[] = [];
+    const out = segs.map((seg, i) => {
+      const m = DYNAMIC_SEGMENT.exec(seg);
+      if (!m) return seg;
+      const name = m[1] || m[2];
+      let value = params[name];
+      if (value == null && land) {
+        const own = landingValue(segs, land, i);
+        if (own != null) {
+          value = own;
+          fromAccount.push(name);
+        }
+      }
+      if (value == null && defaults[name] != null) value = defaults[name];
+      if (value == null) {
+        // Sensible guess so the page at least renders; id-like → "1", else "sample".
+        value = /id$/i.test(name) ? "1" : "sample";
+        guessed.push(name);
+      }
+      filled[name] = value;
+      return value;
+    });
+    return { url: toAbsoluteUrl(baseUrl, out.join("/")), filled, guessed, fromAccount };
+  };
+  return { fill, landingUrl: async () => (account ? (await accountCtx())?.landingUrl : undefined) };
+}
+
+/** Fills route paths (segmentFiller), and says where the signed-in account landed. */
+interface SegmentFiller {
+  fill: (routePath: string) => Promise<FilledPath>;
+  /** The account's landing URL, when the call is signed in (asks for it). */
+  landingUrl: () => Promise<string | undefined>;
+}
+
+/**
+ * The landing URL's value for route segment `i`, when the landing URL is the
+ * same page up to it: every static segment before `i` equal (and at least one
+ * — a leading `/:slug` would match any page), dynamic ones taken as they come.
+ */
+export function landingValue(routeSegs: string[], landingSegs: string[], i: number): string | undefined {
+  if (i >= landingSegs.length || !landingSegs[i]) return undefined;
+  let statics = 0;
+  for (let j = 0; j < i; j++) {
+    if (DYNAMIC_SEGMENT.test(routeSegs[j])) continue;
+    if (routeSegs[j].toLowerCase() !== (landingSegs[j] ?? "").toLowerCase()) return undefined;
+    if (routeSegs[j]) statics++;
+  }
+  if (statics === 0) return undefined;
+  try {
+    return decodeURIComponent(landingSegs[i]);
+  } catch {
+    return landingSegs[i];
+  }
 }
 
 /**
@@ -249,8 +351,49 @@ export async function revealOnRoute(
       ...(plan.conditions ? { conditions: plan.conditions } : {}),
       applied: plan.applied,
       ...(plan.note ? { note: plan.note } : {}),
+      ...(!plan.applied ? { sections: await listSections(page.path, page.name) } : {}),
     },
   };
+}
+
+/**
+ * A predicate for PageOptions.isPublicUrl from the route map: a URL is public
+ * when it lands on a route the map knows and marks unprotected. Only when the
+ * map marks at least one route protected — otherwise it cannot tell public
+ * from protected and nothing is called public. (The app's root is never a
+ * signed-out signal anyway; see BrowserSession.)
+ */
+export function publicUrlCheck(routes: RouteMapEntry[]): (url: string) => boolean {
+  const anyProtected = routes.some((r) => r.isProtected);
+  return (url) => {
+    if (!anyProtected) return false;
+    const hit = routeForUrl(url, routes);
+    return !!hit && !hit.route.isProtected && hit.route.protection !== "unknown";
+  };
+}
+
+/**
+ * The warning for a section that was asked for and could not be revealed:
+ * the page will show its default section, and these are the ones that can be.
+ * Undefined when the section was revealed (or none was asked for).
+ */
+export function unrevealedSectionWarning(
+  requested: string | undefined,
+  vs: ResolvedRoute["viewSection"] | undefined
+): string | undefined {
+  if (!vs || vs.applied || requested == null) return undefined;
+  const reachable = (vs.sections ?? []).filter((s) => s.reachedBy !== "unknown");
+  const unreachable = (vs.sections ?? []).filter((s) => s.reachedBy === "unknown");
+  return (
+    `Section "${requested}" of ${vs.container} could not be revealed: no URL query and no click switches to it ` +
+    `statically (${vs.condition ?? (vs.conditions ? JSON.stringify(vs.conditions) : `keyed on ${vs.selector ?? "app state"}`)}). ` +
+    "The step shows the page's default section, not that one. " +
+    (reachable.length
+      ? `Sections this page can reveal: ${reachable.map((s) => `"${s.id}" (${s.reachedBy})`).join(", ")}. `
+      : "No section of this page has a static reveal. ") +
+    (unreachable.length > 1 ? `Not revealable: ${unreachable.map((s) => `"${s.id}"`).join(", ")}. ` : "") +
+    "Reach it with your own click actions instead of `section`."
+  );
 }
 
 /** Set `key=value` on a URL's query, replacing an existing value; values are %-encoded. */
@@ -283,7 +426,7 @@ export function setQueryParam(url: string, key: string, value: string): string {
  */
 async function resolveViaMountPath(
   opts: { baseUrl: string; component?: string; section?: string; file?: string },
-  params: Record<string, string>,
+  filler: SegmentFiller,
   routes: RouteMapEntry[],
   scanner: ComponentScanner,
   cache: CacheManager
@@ -308,7 +451,21 @@ async function resolveViaMountPath(
     );
   }
   const target = resolved.node;
-  const plan = await planMountPath(target, routes, catalog.components, cache);
+  const fill = filler.fill;
+  // Which routed pages would open with a placeholder id: they cost more than
+  // an extra app-state hop, so a static page (or the account's own page) wins.
+  const guessedRoutes = new Set<string>();
+  for (const r of routes) {
+    if (r.isDynamic && (await fill(r.path)).guessed.length) guessedRoutes.add(r.path);
+  }
+  // The page the signed-in account lands on is one it can open; a role's
+  // render goes through its own shell when that shell mounts the target.
+  const landing = await filler.landingUrl();
+  const home = landing ? routeForUrl(landing, routes)?.route : undefined;
+  const plan = await planMountPath(target, routes, catalog.components, cache, {
+    needsGuess: (r) => guessedRoutes.has(r.path),
+    ...(home ? { accountHome: home } : {}),
+  });
   if (!plan) {
     throw new Error(
       `No routed page mounts "${name}" (${target.relativePath}) — walked up to 8 levels of ` +
@@ -317,7 +474,7 @@ async function resolveViaMountPath(
     );
   }
 
-  const { url: baseUrl, filled, guessed } = fillSegments(opts.baseUrl, plan.route.path, params);
+  const { url: baseUrl, filled, guessed, fromAccount } = await fill(plan.route.path);
   let url = baseUrl;
   for (const q of plan.query) url = setQueryParam(url, q.key, q.value);
   let revealActions = [...plan.revealActions];
@@ -337,6 +494,7 @@ async function resolveViaMountPath(
     isProtected: plan.route.isProtected,
     filledParams: filled,
     guessedParams: guessed,
+    ...(fromAccount.length ? { accountParams: fromAccount } : {}),
     ...(revealActions.length ? { revealActions } : {}),
     ...(viewSection ? { viewSection } : {}),
     mountPath: plan.hops,
