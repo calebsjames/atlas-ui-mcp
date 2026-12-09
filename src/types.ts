@@ -123,6 +123,8 @@ export interface BrowserLoginConfig {
   successSelector?: string;
   /** Or confirm the URL changed to include this substring (e.g. "/home"). */
   successUrlIncludes?: string;
+  /** How long the success check may take, in ms (default 15000). */
+  successTimeoutMs?: number;
 }
 
 /**

@@ -484,6 +484,9 @@ If your app is behind a login, add a `login` block. The session authenticates **
 | `actions` | The same action types as `capture_flow` (`fill`, `click`, …). `text` supports `${ENV_VAR}`. |
 | `successSelector` | Wait for this to confirm login succeeded (e.g. a "Logout" link). |
 | `successUrlIncludes` | Or confirm the URL changed to include this substring. |
+| `successTimeoutMs` | How long the success check may take (default `15000`). |
+
+When the login does not reach its success check, the error says what the page's own traffic showed while it ran: the server the app calls did not answer (the backend behind that dev server is not running), the server refused the sign-in (with the status), the browser blocked the call for its origin (CORS: a dev server on another port must be allowed by the API), or the last action sent no request at all. Only when the traffic explains nothing does it fall back to "check selectors, success check, and credentials".
 
 The env vars must be visible to the MCP server process: put them in the workspace's `.env` (git-ignored; read at startup and again by `reset_login` and `server_info {refresh: true}`, so a value added or changed later needs no restart; a variable from the real environment is never overridden), or set them in the `env` block of your `mcp.json` server entry. A login whose variables are not set is refused before the browser starts, naming them.
 

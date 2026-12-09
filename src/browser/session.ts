@@ -32,6 +32,7 @@ import {
 } from "./quiet.js";
 import { errMessage, toAbsoluteUrl } from "../util.js";
 import { probeDevServer, type DevServerProbe } from "./preflight.js";
+import { explainLoginFailure } from "./loginDiagnosis.js";
 
 /**
  * Skip body summarization above this size — record the byte count, but don't
@@ -377,7 +378,7 @@ export class BrowserSession {
     throw new Error(
       `${where} needs the environment variable${vars.length > 1 ? "s" : ""} ${vars.join(", ")}, ` +
         `${vars.length > 1 ? "which are" : "which is"} not set. Add ${vars.length > 1 ? "them" : "it"} to ` +
-        `${path.join(this.workspaceRoot, ".env")} (or to the MCP server's env), then call reset_login` +
+        `${path.join(this.workspaceRoot, ".env")} (a git worktree also reads the main checkout's .env; or set them in the MCP server's env), then call reset_login` +
         `${name === DEFAULT_PROFILE ? "" : ` {"loginAs":"${name}"}`}: it re-reads the .env file, no restart. ` +
         'Public pages are still checkable: pass "public": true to skip login.'
     );
@@ -977,17 +978,21 @@ export class BrowserSession {
    */
   private async performLogin(page: Page, login: BrowserLoginConfig): Promise<void> {
     const url = toAbsoluteUrl(this.baseUrl, login.url);
+    const diag = this.diagByPage.get(page);
+    const mark = diag
+      ? { requests: diag.requests.length, failed: diag.failedRequests.length, console: diag.consoleErrors.length }
+      : null;
     try {
       await this.navigate(page, url, "quiet");
       for (const action of login.actions) {
         await runAction(page, resolveSecrets(action as FlowAction));
       }
       if (login.successSelector) {
-        await page.waitForSelector(login.successSelector, { timeout: 15_000 });
+        await page.waitForSelector(login.successSelector, { timeout: login.successTimeoutMs ?? 15_000 });
       }
       if (login.successUrlIncludes) {
         const needle = login.successUrlIncludes;
-        await page.waitForURL((u) => u.toString().includes(needle), { timeout: 15_000 });
+        await page.waitForURL((u) => u.toString().includes(needle), { timeout: login.successTimeoutMs ?? 15_000 });
       }
       // Let the auth token settle into storage before the first real navigation.
       await page.waitForTimeout(500);
@@ -995,9 +1000,23 @@ export class BrowserSession {
       // Say where the login stopped: the URL, the page title, and a screenshot
       // of that state — a bare selector timeout sent agents to wrong theories.
       const where = await this.describeFailedPage(page, "login-failed");
+      // The page's own traffic during the login usually names the cause (the
+      // backend is down, the server refused, CORS, nothing was submitted).
+      let cause = "";
+      if (diag && mark) {
+        await this.settlePending(diag).catch(() => {});
+        cause = explainLoginFailure(
+          {
+            requests: diag.requests.slice(mark.requests),
+            failedRequests: diag.failedRequests.slice(mark.failed),
+            consoleErrors: diag.consoleErrors.slice(mark.console),
+          },
+          this.baseUrl
+        );
+      }
       throw new Error(
         `Login pre-step failed (${errMessage(err).split("\n")[0]}). ${where} ` +
-          "Check browser.login selectors, success check, and credentials."
+          (cause || "Check browser.login selectors, success check, and credentials.")
       );
     }
   }

@@ -70,6 +70,12 @@
   the worktree itself. Credentials are now looked up in the checkout's own
   `.env`, then the configured checkout's, then the repository's main
   worktree's.
+- **A login that timed out said only "check selectors, success check, and
+  credentials"**, also when the backend behind the dev server was not
+  running. The error now names what the page's traffic showed during the
+  login: the server did not answer, it refused the sign-in (with the status),
+  the browser blocked the call (CORS, naming the origin to allow), or nothing
+  was submitted. New `login.successTimeoutMs` (default 15000).
 
 ## 3.2.0 — 2026-12-08
 
