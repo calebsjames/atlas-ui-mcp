@@ -134,7 +134,7 @@ async function refresh(ctx: ToolContext): Promise<NonNullable<ServerInfo["refres
   try {
     // Credentials live in the workspace .env (a worktree falls back to the
     // configured checkout's): re-read it, so a profile added after startup works.
-    loadDotEnvFiles([ctx.workspaceRoot, ...(ctx.configuredRoot ? [ctx.configuredRoot] : [])]);
+    loadDotEnvFiles(ctx.envRoots ?? [ctx.workspaceRoot, ...(ctx.configuredRoot ? [ctx.configuredRoot] : [])]);
     const config = await loadConfig(ctx.workspaceRoot, ctx.configuredRoot);
     ctx.config = config;
     ctx.browserConfig = config.browser || {};

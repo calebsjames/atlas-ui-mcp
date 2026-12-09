@@ -8,7 +8,6 @@ import {
 import path from "path";
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
-import { loadDotEnvFiles } from "./config/dotenv.js";
 import { ALL_TOOLS, SERVER_INSTRUCTIONS } from "./server/toolDefs.js";
 import { dispatchTargetedCall } from "./server/dispatch.js";
 import { WorkspaceRegistry } from "./server/workspaces.js";
@@ -29,12 +28,9 @@ const session = resolveSessionRoot({
 });
 const WORKSPACE_ROOT = session.root;
 
-// A worktree normally has no .env (gitignored): the configured checkout's is
-// the fallback for `${ENV_VAR}` login credentials. Existing values are kept.
-loadDotEnvFiles([WORKSPACE_ROOT, ...(session.configured && session.configured !== WORKSPACE_ROOT ? [session.configured] : [])]);
-
 // One set of services (config, catalog, watcher, browser) per checkout; the
-// session's is loaded now, another worktree's when a call first names it.
+// session's is loaded now (with its .env, or the main checkout's when a
+// worktree has none), another worktree's when a call first names it.
 const registry = new WorkspaceRegistry(session);
 const { ctx, release: releaseStartup } = await registry.acquire();
 releaseStartup();

@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { loadConfig } from "../config/configLoader.js";
+import { loadDotEnvFiles } from "../config/dotenv.js";
 import { ComponentScanner } from "../scanner/componentScanner.js";
 import { PropParser } from "../parser/propParser.js";
 import { CacheManager } from "../cache/cacheManager.js";
@@ -8,9 +9,25 @@ import { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import { BrowserSession } from "../browser/session.js";
 import type { BrowserConfig } from "../types.js";
 import type { ToolContext } from "./dispatch.js";
-import { listWorktrees, resolveRootArg, type RootResolution } from "../root/rootResolver.js";
+import { gitRepoInfo, listWorktrees, resolveRootArg, type RootResolution } from "../root/rootResolver.js";
 import { normalizeBaseUrl } from "../root/listener.js";
 import { checkoutGitInfo } from "../root/gitInfo.js";
+
+/**
+ * Where a checkout's `${ENV_VAR}` credentials may come from, in order: its own
+ * .env, the configured checkout's, then the repository's main worktree's. A
+ * linked worktree normally has no .env (it is git-ignored), whichever path the
+ * MCP config names.
+ */
+export function envRootsFor(root: string, session: RootResolution): string[] {
+  const offset = (() => {
+    const top = gitRepoInfo(root)?.toplevel;
+    return top ? path.relative(top, root) : "";
+  })();
+  const mainWorktree = listWorktrees(root)[0]?.path;
+  const candidates = [root, session.configured, session.root, mainWorktree ? path.join(mainWorktree, offset) : undefined];
+  return [...new Set(candidates.filter((r): r is string => !!r))];
+}
 
 /** A per-call `root` or `baseUrl` the server refuses. */
 export class CallTargetError extends Error {
@@ -128,6 +145,7 @@ export class WorkspaceRegistry {
         : root !== this.session.root
           ? this.session.root
           : undefined;
+    loadDotEnvFiles(envRootsFor(root, this.session));
     const config = await loadConfig(root, configuredRoot);
     const browserConfig = config.browser || {};
     const browsers = new Map<string, BrowserSession>();
@@ -149,6 +167,7 @@ export class WorkspaceRegistry {
         routeAnalyzer: new RouteAnalyzer(root, config),
         browser: main,
         rootSource: source,
+        envRoots: envRootsFor(root, this.session),
         ...(configuredRoot ? { configuredRoot } : {}),
       },
     };

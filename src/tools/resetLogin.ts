@@ -37,7 +37,7 @@ export async function resetLogin(
   try {
     // Credentials live in the workspace .env (a worktree falls back to the
     // configured checkout's): re-read it, so a profile added after startup works.
-    loadDotEnvFiles([ctx.workspaceRoot, ...(ctx.configuredRoot ? [ctx.configuredRoot] : [])]);
+    loadDotEnvFiles(ctx.envRoots ?? [ctx.workspaceRoot, ...(ctx.configuredRoot ? [ctx.configuredRoot] : [])]);
     const fresh = await loadConfig(ctx.workspaceRoot, ctx.configuredRoot);
     ctx.browserConfig = fresh.browser || {};
     if (ctx.applyBrowserConfig) ctx.applyBrowserConfig(ctx.browserConfig);

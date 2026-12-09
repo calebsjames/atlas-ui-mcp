@@ -66,6 +66,10 @@
   needed. `reset_login` and `server_info {refresh: true}` re-read it; values
   the `.env` set earlier are updated, real environment variables are never
   overridden.
+- **A worktree with no `.env`** could not sign in when the MCP config named
+  the worktree itself. Credentials are now looked up in the checkout's own
+  `.env`, then the configured checkout's, then the repository's main
+  worktree's.
 
 ## 3.2.0 — 2026-12-08
 

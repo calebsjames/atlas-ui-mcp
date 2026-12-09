@@ -10,7 +10,7 @@ import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { dispatchTargetedCall } from "./dispatch.js";
-import { WorkspaceRegistry } from "./workspaces.js";
+import { WorkspaceRegistry, envRootsFor } from "./workspaces.js";
 import { ALL_TOOLS } from "./toolDefs.js";
 import { mismatchWarning } from "./meta.js";
 import { listWorktrees, resolveRootArg, resolveSessionRoot } from "../root/rootResolver.js";
@@ -226,6 +226,26 @@ test("a file added to a worktree after its first call is seen by the next one", 
       fs.rmSync(file, { force: true });
     }
   } finally {
+    await registry.closeAll();
+  }
+});
+
+test("a worktree with no .env signs in with the main checkout's, whichever path the config names", async () => {
+  fs.writeFileSync(path.join(main, ".env"), "T_ROOTS_LOGIN_EMAIL=someone@example.test\n");
+  // The config names the worktree itself, so there is no other "configured" checkout to fall back to.
+  const session = resolveSessionRoot({ configured: feature, cwd: feature });
+  assert.deepEqual(envRootsFor(feature, session), [feature, main]);
+  const registry = new WorkspaceRegistry(session);
+  try {
+    delete process.env.T_ROOTS_LOGIN_EMAIL;
+    await dispatchTargetedCall("search_components", { query: "Card" }, registry);
+    assert.equal(process.env.T_ROOTS_LOGIN_EMAIL, "someone@example.test", "loaded with the workspace");
+    fs.writeFileSync(path.join(main, ".env"), "T_ROOTS_LOGIN_EMAIL=changed@example.test\n");
+    await dispatchTargetedCall("reset_login", { relogin: false }, registry);
+    assert.equal(process.env.T_ROOTS_LOGIN_EMAIL, "changed@example.test", "re-read by reset_login");
+  } finally {
+    delete process.env.T_ROOTS_LOGIN_EMAIL;
+    fs.rmSync(path.join(main, ".env"), { force: true });
     await registry.closeAll();
   }
 });

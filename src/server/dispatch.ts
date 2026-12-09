@@ -53,6 +53,8 @@ export interface ToolContext {
   rootSource?: string;
   /** The configured workspace root when it is not this one: its .atlas-ui.json is the fallback config. */
   configuredRoot?: string;
+  /** Directories whose .env may supply login credentials, in order (see envRootsFor). */
+  envRoots?: string[];
   /** Push a reloaded browser config to every browser session of this workspace (one per dev-server URL). */
   applyBrowserConfig?: (config: BrowserConfig) => void;
   /** The session's checkout, the repository's worktrees and which of them are loaded (server_info). */
