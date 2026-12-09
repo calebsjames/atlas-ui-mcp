@@ -471,7 +471,8 @@ export class ComponentScanner {
       // so watch the whole tree for .ts edits (target dirs double-fire; an
       // invalidation is idempotent).
       const recursive = this.fallbackScan;
-      const rootWatcher = fs.watch(srcDir, { recursive });
+      const rootAbort = new AbortController();
+      const rootWatcher = fs.watch(srcDir, { recursive, signal: rootAbort.signal });
       let rootStopped = false;
       (async () => {
         try {
@@ -490,7 +491,7 @@ export class ComponentScanner {
       })();
       stopFunctions.push(() => {
         rootStopped = true;
-        (rootWatcher as unknown as { close?: () => void }).close?.();
+        rootAbort.abort();
       });
     } catch {
       // src/ doesn't exist, skip
@@ -500,7 +501,11 @@ export class ComponentScanner {
       const targetDir = path.join(this.workspaceRoot, target.dir);
       try {
         await fs.access(targetDir);
-        const watcher = fs.watch(targetDir, { recursive: true });
+        // The promise-based watcher has no close(): aborting its signal is the
+        // only way to release the OS watch. Setting a flag alone left it open
+        // until the next file event, so every restart leaked one per directory.
+        const abort = new AbortController();
+        const watcher = fs.watch(targetDir, { recursive: true, signal: abort.signal });
         let stopped = false;
 
         (async () => {
@@ -528,7 +533,7 @@ export class ComponentScanner {
 
         stopFunctions.push(() => {
           stopped = true;
-          (watcher as unknown as { close?: () => void }).close?.();
+          abort.abort();
         });
       } catch {
         // Directory doesn't exist, skip watcher

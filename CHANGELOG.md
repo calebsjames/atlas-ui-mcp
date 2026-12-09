@@ -15,6 +15,13 @@
   never written. Local file only; a write failure never affects the call.
   See README → Call log.
 
+### Fixed
+
+- **Stopping the file watcher did not release its file watches.** The stop
+  function only set a flag, so the OS watches stayed open until the next file
+  event, and every watcher restart (`server_info {refresh: true}`) left a
+  full set behind. They are now closed at once.
+
 ## 3.2.0 — 2026-12-08
 
 ECS-983 below, plus ECS-715 and ECS-619 (unreleased until now).
