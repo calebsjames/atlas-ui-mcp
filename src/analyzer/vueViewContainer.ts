@@ -12,10 +12,12 @@ import {
 } from "./sfcParser.js";
 import { VUE_BUILTINS } from "./vueTemplate.js";
 import { parseGateDisjuncts, type GateDisjunct } from "./gateExpression.js";
+import { findEventSwitches, labelTextSelector } from "./eventSwitches.js";
 import {
   findVueRouteQueryKey,
   activatorSelector,
   type Section,
+  type SectionActivator,
   type ViewContainer,
 } from "./viewContainer.js";
 
@@ -30,7 +32,7 @@ import {
  * app-specific name — so it generalizes to any tab/section shell.
  */
 export function extractVueViewContainer(source: string, componentName: string): ViewContainer | null {
-  const { templateAst } = parseSfc(source);
+  const { templateAst, descriptor } = parseSfc(source);
   if (!templateAst) return null;
 
   // Every gated element, one entry per `||` disjunct, in source order.
@@ -90,6 +92,22 @@ export function extractVueViewContainer(source: string, componentName: string): 
     if (vars.includes(chosen)) vars.forEach((v) => related.add(v));
   }
 
+  // Variables a child component sets from the value it emits (a rail, a tab
+  // strip): their sections are switched by a control in that child.
+  const script = [descriptor?.script?.content, descriptor?.scriptSetup?.content].filter(Boolean).join("\n");
+  const switches = findEventSwitches(templateAst, script);
+  const activatorFor = (v: string, value: string): SectionActivator | undefined => {
+    const el = activators.get(`${v}\0${value}`);
+    if (el) {
+      const label = activatorText(el);
+      const selector = activatorSelector(staticAttr(el, "data-testid"), label);
+      if (selector) return { selector, ...(label ? { label } : {}) };
+    }
+    const sw = switches.get(v);
+    if (sw) return { selector: labelTextSelector(value), label: value, inferred: true, via: `${sw.component} ${sw.via}` };
+    return undefined;
+  };
+
   const queryKeys = new Map<string, string | undefined>();
   const queryKeyOf = (v: string) => {
     if (!queryKeys.has(v)) queryKeys.set(v, findVueRouteQueryKey(source, v));
@@ -135,11 +153,15 @@ export function extractVueViewContainer(source: string, componentName: string): 
     if (terms.length > 1) section.conditions = conditions;
     if (disjunct.extra) section.alsoRequires = disjunct.extra;
 
-    const activatorEl = activators.get(`${primary.var}\0${primary.value}`);
-    if (activatorEl) {
-      const label = activatorText(activatorEl);
-      const selector = activatorSelector(staticAttr(activatorEl, "data-testid"), label);
-      if (selector) section.activator = { selector, ...(label ? { label } : {}) };
+    const primaryActivator = activatorFor(primary.var, primary.value);
+    if (primaryActivator) section.activator = primaryActivator;
+    // A compound section is reached by one click per variable, the coarser
+    // switch (fewer values) first.
+    let path: SectionActivator[] | undefined;
+    if (terms.length > 1) {
+      const ordered = [...terms].sort((a, b) => valuesByVar.get(a.var)!.size - valuesByVar.get(b.var)!.size);
+      const steps = ordered.map((t) => activatorFor(t.var, t.value));
+      if (steps.every((x): x is SectionActivator => !!x)) path = steps;
     }
 
     const keys = terms.map((t) => ({ t, key: queryKeyOf(t.var) }));
@@ -149,8 +171,11 @@ export function extractVueViewContainer(source: string, componentName: string): 
       section.queryParam = { key: primaryKey.key!, value: primary.value };
       const others = keys.filter((k) => k.t !== primary).map((k) => ({ key: k.key!, value: k.t.value }));
       if (others.length) section.alsoQuery = others;
-    } else if (activatorEl && terms.length === 1) {
+    } else if (terms.length === 1 && primaryActivator) {
       section.reachedBy = "click";
+    } else if (path) {
+      section.reachedBy = "click";
+      section.activators = path;
     }
     sections.push(section);
     byId.set(id, section);

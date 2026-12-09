@@ -4,7 +4,13 @@ import type { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import type { ComponentScanner } from "../scanner/componentScanner.js";
 import type { CacheManager } from "../cache/cacheManager.js";
 import type { BrowserConfig } from "../types.js";
-import { resolveRoute, revealOnRoute, routeForUrl } from "../browser/resolveRoute.js";
+import {
+  publicUrlCheck,
+  resolveRoute,
+  revealOnRoute,
+  routeForUrl,
+  unrevealedSectionWarning,
+} from "../browser/resolveRoute.js";
 import { getRouteMap, type RouteMapEntry } from "./getRouteMap.js";
 import type { McpContentResult } from "../browser/response.js";
 import { toAbsoluteUrl } from "../util.js";
@@ -68,11 +74,17 @@ export async function captureFlow(
   let routes: RouteMapEntry[] | undefined;
   const routeMap = async () => (routes ??= await getRouteMap(routeAnalyzer, scanner, cache));
   let current: { route: RouteMapEntry; url: string } | undefined;
+  // A route's id segments come from the signed-in account's own page (where
+  // its login landed) before a placeholder is guessed; asked for only when a
+  // segment has no param, and never for a public flow.
+  const account = args.public ? undefined : () => session.accountContext(args.loginAs);
+  const warnings: string[] = [];
 
   for (let i = 0; i < args.steps.length; i++) {
     const step = args.steps[i] ?? {};
     let url: string | undefined;
     let revealActions: FlowAction[] | undefined;
+    let warning: string | undefined;
 
     if (step.url) {
       // Accept absolute URLs or dev-server-relative paths, like check_page does.
@@ -88,6 +100,7 @@ export async function captureFlow(
         const r = await revealOnRoute(current.route, url, { sectionId: step.section }, cache);
         url = r.url;
         revealActions = r.revealActions;
+        warning = unrevealedSectionWarning(step.section, r.viewSection);
         current = { ...current, url };
       }
     } else if (step.component || step.route) {
@@ -99,6 +112,7 @@ export async function captureFlow(
           section: step.section,
           params: step.params,
           defaultParams: browserConfig.routeParams,
+          ...(account ? { account } : {}),
         },
         routeAnalyzer,
         scanner,
@@ -106,6 +120,13 @@ export async function captureFlow(
       );
       url = r.url;
       revealActions = r.revealActions;
+      warning = unrevealedSectionWarning(step.section, r.viewSection);
+      if (r.guessedParams.length) {
+        warnings.push(
+          `Step ${i + 1}: guessed ${r.guessedParams.map((p) => `"${p}"`).join(", ")} in ${r.routePath} (${url}). ` +
+            'Pass the step\'s "params" for a real record.'
+        );
+      }
       const route = (await routeMap()).find((x) => x.path === r.routePath);
       current = route ? { route, url } : undefined;
     } else if (step.section) {
@@ -123,7 +144,9 @@ export async function captureFlow(
         current = { ...current, url };
       }
       revealActions = r.revealActions;
+      warning = unrevealedSectionWarning(step.section, r.viewSection);
     }
+    if (warning) warnings.push(`Step ${i + 1}: ${warning}`);
     // A step with neither navigation nor actions is a settle/screenshot of
     // the current page — allowed.
 
@@ -144,6 +167,7 @@ export async function captureFlow(
       continueOnError: step.continueOnError,
       ...(step.waitUntil ? { waitUntil: step.waitUntil } : {}),
       ...(step.viewport ? { viewport: step.viewport } : {}),
+      ...(warning ? { warning } : {}),
     });
   }
 
@@ -152,6 +176,7 @@ export async function captureFlow(
     requireAuth: !args.public,
     waitUntil: args.waitUntil,
     loginAs: args.loginAs,
+    isPublicUrl: publicUrlCheck(await routeMap()),
     viewport: args.viewport,
     mockApi: args.mockApi,
     captureBodies: args.captureBodies,
@@ -163,9 +188,11 @@ export async function captureFlow(
     step: i + 1,
     label: r.label,
     url: r.url,
+    finalUrl: r.finalUrl,
     title: r.title,
     performed: r.performed,
     error: r.error,
+    ...(r.warning ? { warning: r.warning } : {}),
     clean: r.clean,
     consoleErrors: r.consoleErrors,
     pageErrors: r.pageErrors,
@@ -188,6 +215,7 @@ export async function captureFlow(
         passed: allClean && !stoppedEarly,
         stoppedEarly,
         stepsCompleted: `${completed}/${resolved.length}`,
+        ...(warnings.length ? { warnings } : {}),
         ...(flow.mockApi ? { mockApi: flow.mockApi } : {}),
         ...(flow.captureBodies ? { captureBodies: flow.captureBodies } : {}),
         signedInAs: flow.signedInAs,

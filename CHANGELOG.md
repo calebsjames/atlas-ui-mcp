@@ -1,6 +1,81 @@
 # Changelog
 
-## Unreleased
+## 3.2.0 — 2026-12-08
+
+ECS-983 below, plus ECS-715 and ECS-619 (unreleased until now).
+
+### ECS-983 — ambiguous `within`, `nth` over hidden matches, a shared browser, re-login gaps, placeholder ids, sections switched by a child, the final URL, clipped overflow
+
+From a review of the Studio agent's self-reviews since 2026-11-24: wrong
+clicks from an ambiguous `within`, `nth` indexing hidden duplicates, two
+agents closing each other's page, a root redirect read as a dead session,
+renders at `/coach/1`, a dashboard whose sections were all `unknown`, no
+way to see a `router.replace`, and overflow reported on a page that clips it.
+
+#### Fixed
+
+- **`within` matching more than one container** took the first in page
+  order ("Book Now within Solo + Guest" clicked the featured card that
+  lists Solo + Guest). The container whose own label is the text now wins:
+  its `aria-label`, then a heading / `label` / `legend` / `th` that is exactly
+  the text, then text that starts with it, then any element that is exactly
+  it, then a substring; at an equal rank a container at most half the size of
+  the next wins, otherwise the action fails listing the candidates. `performed`
+  names the container used and the ones passed over.
+- **A trailing `>> nth=N` counted hidden matches**: it is now applied after
+  the visible-match filter (`nth=-1` = the last visible); asking past the
+  visible matches says how many there are. `upload` still counts every match.
+- **Two calls on one server closed each other's page** ("Target page,
+  context or browser has been closed"): capture, flows, `withPage`, sign-ins
+  and `reset_login` now queue on the browser. A call that waits longer than
+  `browser.busyTimeoutMs` (new, default 120000) fails with "the browser is
+  busy", naming the call holding it; the queue keeps moving after it.
+- **Re-login.** Ending on the login page is no longer a signed-out signal for
+  the app's root `/` or a page the route map marks public (when the map marks
+  some routes protected; `PageOptions.isPublicUrl`). A login-page-only signal
+  after a working re-login marks only that route, not the whole profile
+  (`reloginFutile` now comes from 401s only). A login pre-step that fails is
+  retried once at once on a fresh context; only a second failure is
+  remembered until `reset_login`, and its error says so.
+- **Placeholder ids.** A dynamic segment with no `params` is filled from the
+  signed-in account's landing URL (the page its login landed on) when that is
+  the same page up to the segment — resolved after sign-in, before
+  `browser.routeParams` and the guess. `render_component` reports
+  `resolved.accountParams` / `guessedParams`; `capture_flow` warns on a
+  guessed segment. Mount planning: a routed ancestor that needs a guessed id
+  costs 15; a state gate under a page that reads a record-opening query key
+  (`openId`, `selectedId`, … — itself or via a composable) costs 4 and is
+  reported as `mountPath[].opensByQuery`; when signed in, a routed ancestor
+  other than the account's landing page costs 8.
+- **A section that could not be revealed** landed `capture_flow` on the
+  default section silently: the step now carries a `warning` (also in the
+  top-level `warnings`) naming the sections that can be revealed.
+- **`horizontalOverflow`** under `overflow-x: hidden | clip` on html/body
+  means a visible element cut off at the right edge (`clippedX`,
+  `overflowingElements`), not `scrollWidth > innerWidth`.
+- **A measure after a viewport change** described the previous width: a
+  resize now waits for the new width, two animation frames, and 300 ms of DOM
+  quiet (at most 1.5 s).
+
+#### Added
+
+- **Sections switched by a child component** (`@tab-change="handler"` whose
+  handler assigns its argument, `@change="tab = $event"`, an arrow, or
+  `v-model:arg`) are `reachedBy: "click"`, with an activator marked
+  `inferred: true` and `via`: an anchored, case- and separator-insensitive
+  text selector for the section's value. Compound sections get `activators`,
+  the coarser variable first. A failed inferred reveal says it was inferred.
+- **`finalUrl`** on every `capture_flow` step, and on `check_page` /
+  `render_component` when it differs from the URL asked for.
+
+#### Changed
+
+- `planMountPath(target, routes, catalog, cache, options?)`;
+  `resolveRoute` takes `account` (lazy) and returns `accountParams`;
+  `BrowserSession.accountContext(loginAs?)` and `withPageDetailed` (the
+  page's `signedInAs` and re-login facts read while holding the browser);
+  `FlowAction.revealOf` (internal, stripped from `captureFlowSteps`);
+  `checkPage(args, session, routes?)`.
 
 ### ECS-715 — response bodies, mocks from a file, automatic re-login, click failures that explain themselves
 

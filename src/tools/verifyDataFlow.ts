@@ -4,7 +4,8 @@ import type { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import type { ComponentScanner } from "../scanner/componentScanner.js";
 import type { CacheManager } from "../cache/cacheManager.js";
 import type { BrowserConfig } from "../types.js";
-import { resolveRoute } from "../browser/resolveRoute.js";
+import { publicUrlCheck, resolveRoute } from "../browser/resolveRoute.js";
+import { getRouteMap } from "./getRouteMap.js";
 import { bodyFields } from "../browser/actions.js";
 import { isApiRequest } from "../browser/network.js";
 import { getDataFlow } from "./getDataFlow.js";
@@ -67,6 +68,7 @@ export async function verifyDataFlow(
       params: args.params,
       defaultParams: browserConfig.routeParams,
       ...(args.file ? { file: args.file } : {}),
+      account: () => session.accountContext(args.loginAs),
     },
     routeAnalyzer,
     scanner,
@@ -113,6 +115,7 @@ export async function verifyDataFlow(
 
   const capture = await session.capture(resolved.url, {
     label: `dataflow-${args.name}`,
+    isPublicUrl: publicUrlCheck(await getRouteMap(routeAnalyzer, scanner, cache)),
     loginAs: args.loginAs,
     viewport: args.viewport,
     settleMs: args.settleMs ?? 500,

@@ -61,52 +61,86 @@ export async function runAction(page: Page, a: FlowAction, ctx: ActionContext = 
   // exists; when the first DOM match is already visible this picks the same
   // element `.first()` did. Every action below requires visibility anyway
   // (waitFor's default state is 'visible'), so no working target is lost.
-  const base = a.within
-    ? scopedTarget(page, need(a.selector, "selector"), a.within)
-    : page.locator(need(a.selector, "selector"));
-  const target = base.filter({ visible: true }).first();
+  //
+  // A trailing `>> nth=N` is taken off the selector and applied AFTER the
+  // visible filter, so it counts visible matches: `button >> nth=1` is the
+  // second button on screen, not the second in the DOM (which may be a hidden
+  // responsive duplicate).
+  const { selector, nth } = splitNth(need(a.selector, "selector"));
+  let base: Locator;
+  let scopeDetail: string | undefined;
+  if (a.within) {
+    const scoped = await scopedTarget(page, selector, a.within, nth, timeout);
+    if ("error" in scoped) throw await explainFailure(scoped.error, page, scoped.base, pickNth(scoped.base.filter({ visible: true }), nth), a, nth);
+    base = scoped.base;
+    scopeDetail = scoped.detail;
+  } else {
+    base = page.locator(selector);
+  }
+  const target = pickNth(base.filter({ visible: true }), nth);
+  const done = (detail?: string): ActionOutcome | undefined => {
+    const parts = [detail, scopeDetail].filter(Boolean);
+    return parts.length ? { detail: parts.join("; ") } : undefined;
+  };
 
   try {
     switch (a.type) {
       case "drag":
-        return { detail: await drag(page, a, target, timeout) };
+        return done(await drag(page, a, target, timeout));
       case "upload":
-        return { detail: await upload(page, a, base, target, timeout, ctx) };
+        // A file input is usually hidden, so `nth` here counts every match.
+        return done(await upload(page, a, nth == null ? base : pickNth(base, nth), target, timeout, ctx));
       case "click":
         await target.click({ timeout });
-        return;
+        return done();
       case "fill":
         await target.fill(a.text ?? "", { timeout });
-        return;
+        return done();
       case "select":
         await target.selectOption(a.text ?? "", { timeout });
-        return;
+        return done();
       case "check":
         await target.check({ timeout });
-        return;
+        return done();
       case "uncheck":
         await target.uncheck({ timeout });
-        return;
+        return done();
       case "hover":
         await target.hover({ timeout });
-        return;
+        return done();
       case "press":
         await target.press(need(a.key, "key"), { timeout });
-        return;
+        return done();
       case "waitFor":
         await target.waitFor({ timeout });
-        return;
+        return done();
       case "scroll":
         // Into view; with x/y, scroll that element's own content by (x, y).
         if (a.x == null && a.y == null) await target.scrollIntoViewIfNeeded({ timeout });
         else await target.evaluate((el, d) => el.scrollBy(d.x ?? 0, d.y ?? 0), { x: a.x, y: a.y });
-        return;
+        return done();
       default:
         throw new Error(`Unknown action type: ${(a as FlowAction).type}`);
     }
   } catch (err) {
-    throw await explainFailure(err, page, base, target, a);
+    throw await explainFailure(err, page, base, target, a, nth);
   }
+}
+
+/**
+ * Split a trailing `>> nth=N` off a selector. Only a trailing one: an `nth`
+ * in the middle of a chain (`tr >> nth=0 >> button`) narrows the chain and is
+ * left to Playwright.
+ */
+export function splitNth(selector: string): { selector: string; nth?: number } {
+  const m = /^([\s\S]*?)\s*>>\s*nth\s*=\s*(-?\d+)\s*$/.exec(selector);
+  if (!m || !m[1].trim()) return { selector };
+  return { selector: m[1], nth: Number(m[2]) };
+}
+
+/** The `nth` match of a locator (`-1` = the last); the first when `nth` is absent. */
+function pickNth(loc: Locator, nth: number | undefined): Locator {
+  return nth == null ? loc.first() : loc.nth(nth);
 }
 
 /** Box + centre of a visible element (waits for it to be visible). */
@@ -134,7 +168,8 @@ async function drag(page: Page, a: FlowAction, source: Locator, timeout: number)
   let x: number;
   let y: number;
   if (a.toSelector) {
-    const t = await centreOf(page.locator(a.toSelector).filter({ visible: true }).first(), timeout, `target ${a.toSelector}`);
+    const to = splitNth(a.toSelector);
+    const t = await centreOf(pickNth(page.locator(to.selector).filter({ visible: true }), to.nth), timeout, `target ${a.toSelector}`);
     ({ x, y } = a.to ? { x: t.x + a.to.x, y: t.y + a.to.y } : { x: t.cx, y: t.cy });
   } else {
     ({ x, y } = { x: from.cx + a.to!.x, y: from.cy + a.to!.y });
@@ -209,13 +244,20 @@ const NEEDS_ENABLED = new Set<FlowAction["type"]>(["click", "fill", "select", "c
  * disabled. The raw Playwright log shows retries against a resolved node,
  * which reads like a flaky click rather than a selector or state problem.
  */
-async function explainFailure(err: unknown, page: Page, base: Locator, target: Locator, a: FlowAction): Promise<unknown> {
+async function explainFailure(
+  err: unknown,
+  page: Page,
+  base: Locator,
+  target: Locator,
+  a: FlowAction,
+  nth?: number
+): Promise<unknown> {
   if (!(err instanceof Error) || !err.message.includes("Timeout")) return err;
   const on = `Action "${a.type}" on ${a.selector}${a.within ? ` within ${JSON.stringify(a.within)}` : ""}`;
   try {
     const total = await base.count();
     if (total === 0 && a.within && a.selector) {
-      const alone = await page.locator(a.selector).count();
+      const alone = await page.locator(splitNth(a.selector).selector).count();
       const scope = parseWithin(a.within);
       return new Error(
         "selector" in scope
@@ -227,10 +269,17 @@ async function explainFailure(err: unknown, page: Page, base: Locator, target: L
             `an engine prefix, e.g. "within": "css=tr.selected". ${err.message}`
       );
     }
-    if (total > 0 && (await base.filter({ visible: true }).count()) === 0) {
+    const visible = total > 0 ? await base.filter({ visible: true }).count() : 0;
+    if (total > 0 && visible === 0) {
       return new Error(
         `Action "${a.type}" on ${a.selector}: ${total} match(es) but none visible ` +
           `(hidden duplicates / collapsed container?). ${err.message}`,
+      );
+    }
+    if (nth != null && visible > 0 && visible <= (nth < 0 ? -nth - 1 : nth)) {
+      return new Error(
+        `${on}: only ${visible} visible match(es) (${total} in all), so \`>> nth=${nth}\` has nothing to pick — ` +
+          `a trailing nth counts VISIBLE matches, from 0. ${err.message}`
       );
     }
     if (total > 0 && NEEDS_ENABLED.has(a.type)) {
@@ -312,32 +361,172 @@ export function parseWithin(within: string): { text: string | RegExp } | { selec
 }
 
 /**
- * Resolve `selector` inside the innermost element that contains both the
- * `within` text and a `selector` match — the lowest common container, i.e.
- * "the row". `:has-text(T):has(S)` matches every ancestor satisfying both;
- * excluding elements that contain another such element leaves only the
- * innermost, so ancestors (body, list wrapper) never win and same-text
- * matches in OTHER rows are excluded because their row doesn't contain this
- * row's text. The caller applies the visible-match filter and `.first()`.
+ * The innermost elements that contain both the `within` text and a `selector`
+ * match — the lowest common containers, i.e. "the rows". `:has-text(T):has(S)`
+ * matches every ancestor satisfying both; excluding elements that contain
+ * another such element leaves only the innermost, so ancestors (body, list
+ * wrapper) never win and same-text matches in OTHER rows are excluded because
+ * their row doesn't contain this row's text.
  *
  * A plain CSS `selector` is composed into one CSS selector. A `selector` in
- * Playwright syntax (`text=Open`, `role=button[name="Open"]`, `button >> nth=0`)
- * is not valid inside `:has(...)`, so the same innermost-container rule is
- * built from locator filters instead. A `within` written as a selector
- * (`css=tr.selected`, `role=row[name="RK-003"]`, anything with `>>`) is the
- * container itself.
+ * Playwright syntax (`text=Open`, `role=button[name="Open"]`) is not valid
+ * inside `:has(...)`, so the same rule is built from locator filters instead.
  */
-function scopedTarget(page: Page, selector: string, within: string) {
-  const scope = parseWithin(within);
-  if ("selector" in scope) return page.locator(scope.selector).locator(selector);
-  if (typeof scope.text === "string" && !isPlaywrightSyntax(selector)) {
-    const text = JSON.stringify(scope.text);
-    const container = `:has-text(${text}):has(${selector})`;
-    return page.locator(`${container}:not(:has(${container}))`).locator(selector);
+function innermostContainers(page: Page, selector: string, text: string | RegExp): Locator {
+  if (typeof text === "string" && !isPlaywrightSyntax(selector)) {
+    const container = `:has-text(${JSON.stringify(text)}):has(${selector})`;
+    return page.locator(`${container}:not(:has(${container}))`);
   }
-  const hasText = scope.text;
-  const containers = () => page.locator("*").filter({ hasText, has: page.locator(selector) });
-  return containers().filter({ hasNot: containers() }).locator(selector);
+  const containers = () => page.locator("*").filter({ hasText: text, has: page.locator(selector) });
+  return containers().filter({ hasNot: containers() });
+}
+
+/**
+ * Resolve `selector` inside the container `within` names. A `within` written
+ * as a selector (`css=tr.selected`, `role=row[name="RK-003"]`, anything with
+ * `>>`) is the container itself. Written as text, it is the innermost element
+ * holding both that text and a visible `selector` match (see
+ * innermostContainers) — and when more than one such container exists (a
+ * featured card whose list mentions another card's title), the one whose OWN
+ * label is the text wins (see pickContainer); a tie is an error listing the
+ * candidates, never a silent first-in-page-order pick. Waits (up to the
+ * action's timeout) for a candidate to appear; a wait that times out comes
+ * back as `error` for explainFailure.
+ */
+async function scopedTarget(
+  page: Page,
+  selector: string,
+  within: string,
+  nth: number | undefined,
+  timeout: number
+): Promise<{ base: Locator; detail?: string } | { error: Error; base: Locator }> {
+  const scope = parseWithin(within);
+  if ("selector" in scope) return { base: page.locator(scope.selector).locator(selector) };
+  const containers = innermostContainers(page, selector, scope.text);
+  const all = containers.locator(selector);
+  try {
+    await all.filter({ visible: true }).first().waitFor({ state: "visible", timeout });
+  } catch (err) {
+    return { error: err instanceof Error ? err : new Error(String(err)), base: all };
+  }
+  const pick = await pickContainer(containers, selector, scope.text, nth);
+  if (!pick) return { base: all };
+  if ("candidates" in pick) {
+    throw new Error(
+      `Action on ${selector} within ${JSON.stringify(within)}: ${pick.candidates.length} containers hold both that text and a ` +
+        `visible match, and none is a better match than the others (${pick.why}). Candidates, in page order: ` +
+        pick.candidates.map((c, i) => `${i + 1}) ${c}`).join("; ") +
+        `. Make "within" text only the one you mean contains (e.g. its full title), scope by a container selector ` +
+        `("css=…", "role=…"), or use a selector only that one matches.`
+    );
+  }
+  return { base: containers.nth(pick.index).locator(selector), detail: pick.detail };
+}
+
+/** How many containers pickContainer ranks; more than this and the first ones are ranked. */
+const MAX_CONTAINER_CANDIDATES = 25;
+
+interface ContainerInfo {
+  index: number;
+  /** 4: its aria-label is the text; 3: a heading/label in it is the text; 2: its text starts with it; 1: some element in it is exactly the text; 0: contains it. */
+  tier: number;
+  why: string;
+  /** Elements inside it. */
+  size: number;
+  describe: string;
+}
+
+/**
+ * Of the innermost containers holding the `within` text and a visible target,
+ * pick the one whose own label is the text: its accessible name, then a
+ * heading/label/legend/th in it that is exactly the text, then text that
+ * starts with it (a card's title comes first), then any element that is
+ * exactly the text, then a plain substring. At an equal rank the smaller
+ * container wins when it is at most half the size of the next; otherwise the
+ * pick is ambiguous and the candidates come back for the error. Undefined
+ * when no candidate could be read (the caller falls back to every container).
+ */
+async function pickContainer(
+  containers: Locator,
+  selector: string,
+  text: string | RegExp,
+  nth: number | undefined
+): Promise<
+  { index: number; detail: string } | { candidates: string[]; why: string } | undefined
+> {
+  const count = Math.min(await containers.count(), MAX_CONTAINER_CANDIDATES);
+  const arg = typeof text === "string" ? { text } : { re: { source: text.source, flags: text.flags } };
+  const ranked: ContainerInfo[] = [];
+  for (let i = 0; i < count; i++) {
+    const c = containers.nth(i);
+    const visible = await c.locator(selector).filter({ visible: true }).count().catch(() => 0);
+    if (visible === 0 || (nth != null && nth >= 0 && visible <= nth)) continue;
+    const info = await c.evaluate(rankContainer, arg).catch(() => null);
+    if (info) ranked.push({ index: i, ...info });
+  }
+  if (ranked.length === 0) return undefined;
+  const order = [...ranked].sort((a, b) => b.tier - a.tier || a.size - b.size);
+  const [best, next] = order;
+  if (next && next.tier === best.tier && best.size * 2 > next.size) {
+    const tied = ranked.filter((r) => r.tier === best.tier);
+    return { candidates: tied.map((r) => r.describe), why: `each: ${best.why}` };
+  }
+  const others = ranked.filter((r) => r !== best);
+  const detail =
+    `in ${best.describe}` +
+    (others.length
+      ? ` — chosen of ${ranked.length} containers holding the text (${best.why}${next && next.tier === best.tier ? ", and smaller" : ""}); ` +
+        `not ${others.slice(0, 3).map((o) => o.describe).join(", ")}${others.length > 3 ? ", …" : ""}`
+      : "");
+  return { index: best.index, detail };
+}
+
+/** Runs in the page: how well a container's own label matches the `within` text (see pickContainer). */
+function rankContainer(
+  el: Element,
+  arg: { text?: string; re?: { source: string; flags: string } }
+): Omit<ContainerInfo, "index"> {
+  const norm = (s: string | null | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
+  const re = arg.re ? new RegExp(arg.re.source, arg.re.flags.replace(/[gy]/g, "")) : null;
+  const want = norm(arg.text).toLowerCase();
+  const equals = (s: string | null | undefined) => {
+    const t = norm(s);
+    if (!t) return false;
+    if (re) {
+      const m = t.match(re);
+      return !!m && m.index === 0 && m[0].length === t.length;
+    }
+    return t.toLowerCase() === want;
+  };
+  const startsWith = (s: string) => {
+    const t = norm(s);
+    if (re) {
+      const m = t.match(re);
+      return !!m && m.index === 0 && !/[\p{L}\p{N}]/u.test(t.charAt(m[0].length));
+    }
+    return t.toLowerCase().startsWith(want) && !/[\p{L}\p{N}]/u.test(t.charAt(want.length));
+  };
+  const visibleText = (e: Element) => norm((e as HTMLElement).innerText ?? e.textContent);
+
+  let name = el.getAttribute("aria-label") ?? "";
+  const labelledBy = el.getAttribute("aria-labelledby");
+  if (!name && labelledBy) {
+    name = labelledBy.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" ");
+  }
+  const headings = el.querySelectorAll("h1,h2,h3,h4,h5,h6,[role=heading],legend,caption,label,th,dt,summary,figcaption");
+  let tier = 0;
+  let why = "it only contains the text";
+  if (name && equals(name)) [tier, why] = [4, "its accessible name is the text"];
+  else if ([...headings].some((h) => equals(h.textContent))) [tier, why] = [3, "a heading or label in it is exactly the text"];
+  else if (startsWith(visibleText(el))) [tier, why] = [2, "its text starts with the text"];
+  else if ([...el.querySelectorAll("*")].some((d) => equals(d.textContent))) [tier, why] = [1, "an element in it is exactly the text"];
+
+  const cls = typeof (el as HTMLElement).className === "string" ? (el as HTMLElement).className.trim().split(/\s+/).filter(Boolean).slice(0, 2) : [];
+  const lead = visibleText(el);
+  const describe =
+    `<${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}${cls.length ? "." + cls.join(".") : ""}> ` +
+    JSON.stringify(lead.length > 60 ? lead.slice(0, 60) + "…" : lead);
+  return { tier, why, size: el.getElementsByTagName("*").length, describe };
 }
 
 const DEFAULT_MEASURE_STYLES = ["display", "position", "overflow-x", "overflow-y", "z-index", "font-size"];
@@ -371,19 +560,75 @@ async function measure(page: Page, selector: string, properties?: string[]): Pro
       }, props)
     );
   }
-  const pageInfo = await page.evaluate(() => ({
+  const pageInfo = await page.evaluate(pageOverflow);
+  return { selector, count, elements, page: pageInfo };
+}
+
+/**
+ * Runs in the page: viewport, scroll position and whether the page overflows
+ * horizontally. `scrollWidth > innerWidth` alone is not overflow when html or
+ * body clips it (`overflow-x: hidden | clip`): the page cannot scroll sideways
+ * then, and the extra width is usually an off-canvas drawer or a translated
+ * slide. Under a clip, overflow is reported only when a visible element starts
+ * inside the viewport and sticks out past its right edge (content cut off),
+ * and is not clipped by an ancestor of its own; those elements are named.
+ */
+function pageOverflow(): Measurement["page"] {
+  const de = document.documentElement;
+  const body = document.body;
+  const clips = (el: Element | null) => !!el && /^(hidden|clip)$/.test(getComputedStyle(el).overflowX);
+  const clippedBy = clips(de) ? "html" : clips(body) ? "body" : undefined;
+  const base = {
     viewportWidth: innerWidth,
     viewportHeight: innerHeight,
     scrollX: Math.round(scrollX),
     scrollY: Math.round(scrollY),
-    scrollWidth: document.documentElement.scrollWidth,
-    horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
-  }));
-  return { selector, count, elements, page: pageInfo };
+    scrollWidth: de.scrollWidth,
+  };
+  if (!clippedBy) return { ...base, horizontalOverflow: de.scrollWidth > innerWidth };
+  // Under a clip scrollWidth may or may not include what was cut off, so look at what is on screen.
+
+  const vw = innerWidth;
+  const sticking: string[] = [];
+  const reported: Element[] = [];
+  const all = body ? body.getElementsByTagName("*") : [];
+  for (let i = 0; i < all.length && i < 5000 && sticking.length < 3; i++) {
+    const el = all[i];
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0 || r.right <= vw + 1 || r.left >= vw) continue;
+    const cs = getComputedStyle(el);
+    if (cs.visibility === "hidden" || cs.display === "none" || cs.opacity === "0") continue;
+    // Clipped by its own scroller / overflow-hidden ancestor that ends inside the viewport: not visible past the edge.
+    let clipped = false;
+    for (let p = el.parentElement; p && p !== body && p !== de; p = p.parentElement) {
+      if (/^(hidden|clip|auto|scroll)$/.test(getComputedStyle(p).overflowX) && p.getBoundingClientRect().right <= vw + 1) {
+        clipped = true;
+        break;
+      }
+    }
+    if (clipped) continue;
+    // Report the outermost element that sticks out, not each of its children.
+    if (reported.some((r) => r.contains(el))) continue;
+    reported.push(el);
+    const cls = typeof (el as HTMLElement).className === "string" ? (el as HTMLElement).className.trim().split(/\s+/).slice(0, 2).join(".") : "";
+    sticking.push(`<${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}${cls ? "." + cls : ""}> right edge ${Math.round(r.right)}px`);
+  }
+  return {
+    ...base,
+    horizontalOverflow: sticking.length > 0,
+    clippedX: clippedBy,
+    ...(sticking.length ? { overflowingElements: sticking } : {}),
+  };
 }
 
 /** One-line, secret-safe description of an action for the report (`detail` from its outcome). */
 export function describeAction(a: FlowAction, detail?: string): string {
+  const line = describeActionLine(a, detail);
+  // drag and upload put their detail in the line; the rest append it (e.g. which `within` container was used).
+  return detail && a.type !== "drag" && a.type !== "upload" ? `${line} — ${detail}` : line;
+}
+
+function describeActionLine(a: FlowAction, detail?: string): string {
   const scope = a.within ? ` within "${a.within}"` : "";
   switch (a.type) {
     case "drag":

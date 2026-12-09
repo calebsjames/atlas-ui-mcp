@@ -84,7 +84,23 @@ interface AuthWatch {
    * warn without signing in again).
    */
   mode: "relogin" | "afterRelogin" | "futile";
+  /** The caller's judgement that a URL is public: landing on the login page from it is no signal. */
+  isPublicUrl?: (url: string) => boolean;
 }
+
+/**
+ * Another call holds the browser and this one waited `browser.busyTimeoutMs`
+ * for it. Calls on one atlas-ui server share one browser and run one at a time.
+ */
+export class BrowserBusyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BrowserBusyError";
+  }
+}
+
+/** Default wait for the browser before a call gives up as busy (browser.busyTimeoutMs overrides). */
+const DEFAULT_BUSY_TIMEOUT_MS = 120_000;
 
 /** What the app's storage said about the signed-in user, and when/where it was read. */
 type ObservedIdentity = ExtractedIdentity & { observedAt: string; url: string };
@@ -126,6 +142,14 @@ interface Profile {
    * not sign in again.
    */
   reloginFutile: boolean;
+  /**
+   * Routes whose page stayed on the login page after a re-login that worked
+   * (a page this account may not open). Only those routes skip re-login
+   * later; a URL-only signal never marks the whole profile futile.
+   */
+  futileRoutes: Set<string>;
+  /** Where this profile's login landed (`location.href` after the login flow): the app's page for that account. */
+  landingUrl: string | null;
 }
 
 /** Options of a flow (`runFlow` / `runFlowDetailed`). */
@@ -158,6 +182,12 @@ export interface PageOptions {
   loginAs?: string;
   /** Viewport for THIS call's page only (the next call gets the configured default). */
   viewport?: { width: number; height: number };
+  /**
+   * Is this URL a public page? Ending on the login page from a public page (or
+   * from the app's root, always) is not a signed-out signal: apps send `/` and
+   * public pages to their landing page whether signed in or not.
+   */
+  isPublicUrl?: (url: string) => boolean;
 }
 
 /** ensurePage's internal options: `afterRelogin` marks the one retry after an automatic re-login. */
@@ -182,6 +212,17 @@ export class BrowserSession {
   private signedOutWarning = new WeakMap<Page, string>();
   /** Per profile: the most recent call's still-signed-out warning (absent when there was none). */
   private lastWarning = new Map<string, string>();
+  /**
+   * The browser is driven by one call at a time: every call that opens a page
+   * (capture, flow, withPage, reset_login, a sign-in) queues here. Two callers
+   * used to close each other's page: a page is retired when the next call on
+   * that profile opens one, and reset_login drops every profile.
+   */
+  private queueTail: Promise<void> = Promise.resolve();
+  /** The call holding the browser, for a busy error. */
+  private holder: { what: string; since: number } | null = null;
+  /** Calls waiting for the browser. */
+  private waiting = 0;
 
   constructor(
     private readonly workspaceRoot: string,
@@ -206,6 +247,45 @@ export class BrowserSession {
       this.workspaceRoot,
       config.outputDir || ".atlas-ui/captures"
     );
+  }
+
+  /**
+   * Run `fn` holding the browser: queued behind the call that holds it, and
+   * failing with BrowserBusyError after `browser.busyTimeoutMs` (default 120 s)
+   * instead of hanging. A call that gives up keeps the queue moving.
+   */
+  private async exclusive<T>(what: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.queueTail;
+    let release!: () => void;
+    const mine = new Promise<void>((r) => (release = r));
+    this.queueTail = prev.then(() => mine);
+    const limit = this.config.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    this.waiting++;
+    const got = await Promise.race([
+      prev.then(() => true),
+      new Promise<false>((r) => (timer = setTimeout(() => r(false), limit))),
+    ]);
+    this.waiting--;
+    clearTimeout(timer);
+    if (!got) {
+      // Give up this turn, but hand it on as soon as the holder is done.
+      void prev.then(release);
+      const h = this.holder;
+      throw new BrowserBusyError(
+        `The browser is busy: another call${h ? ` (${h.what}, running ${Math.round((Date.now() - h.since) / 1000)} s)` : ""} ` +
+          `holds it${this.waiting ? `, ${this.waiting} more waiting` : ""}, and this call (${what}) waited ` +
+          `${Math.round(limit / 1000)} s. Calls to one atlas-ui server share one browser and run one at a time, so ` +
+          "two agents driving it at once queue. Retry when the other call has finished (browser.busyTimeoutMs sets the wait)."
+      );
+    }
+    this.holder = { what, since: Date.now() };
+    try {
+      return await fn();
+    } finally {
+      this.holder = null;
+      release();
+    }
   }
 
   get baseUrl(): string {
@@ -259,6 +339,7 @@ export class BrowserSession {
       p = {
         name, context: null, page: null, diag: null, loggedIn: false,
         loginError: null, sessionSnapshot: null, lastUrl: null, identity: null, reloginFutile: false,
+        futileRoutes: new Set(), landingUrl: null,
       };
       this.profiles.set(name, p);
     }
@@ -312,25 +393,9 @@ export class BrowserSession {
     opts: EnsurePageOptions = {}
   ): Promise<{ page: Page; diag: DiagBuffers; profile: Profile }> {
     const p = this.profile(opts.loginAs);
-    const context = await this.ensureContext(p);
+    await this.ensureContext(p);
     await this.retirePage(p);
-
-    const page = await context.newPage();
-    p.diag = this.attach(page);
-    p.page = page;
-    if (opts.viewport) await page.setViewportSize(opts.viewport);
-    if (p.sessionSnapshot) {
-      // Seed only an EMPTY sessionStorage on the app's origin, so later
-      // navigations in this page keep whatever the app wrote meanwhile.
-      await page.addInitScript((snap: { origin: string; entries: [string, string][] }) => {
-        try {
-          if (location.origin !== snap.origin || sessionStorage.length > 0) return;
-          for (const [k, v] of snap.entries) sessionStorage.setItem(k, v);
-        } catch {
-          /* storage blocked — nothing to seed */
-        }
-      }, p.sessionSnapshot);
-    }
+    await this.openPage(p, opts.viewport);
 
     const wasLoggedIn = p.loggedIn;
     // The login pre-step records where it ended as the profile's last URL;
@@ -338,7 +403,7 @@ export class BrowserSession {
     const lastUrl = opts.afterRelogin ? p.lastUrl : null;
     if (opts.requireAuth || opts.loginAs) {
       try {
-        await this.ensureLoggedIn(p);
+        await this.loginWithRetry(p, opts.viewport);
         if (lastUrl) p.lastUrl = lastUrl;
       } catch (err) {
         if (!opts.afterRelogin) throw err;
@@ -348,6 +413,9 @@ export class BrowserSession {
         );
       }
     }
+    // A login retried on a fresh context replaced the page.
+    const page = p.page!;
+    const diag = p.diag!;
 
     // Watch this call's first navigation for a signed-out session — when the
     // call needs auth and the session predates it (a login that just ran is
@@ -363,12 +431,75 @@ export class BrowserSession {
       this.authWatch.set(page, {
         profile: p.name,
         login,
-        mark: p.diag.requests.length,
+        mark: diag.requests.length,
         mode: opts.afterRelogin ? "afterRelogin" : p.reloginFutile ? "futile" : "relogin",
+        ...(opts.isPublicUrl ? { isPublicUrl: opts.isPublicUrl } : {}),
       });
     }
 
-    return { page, diag: p.diag, profile: p };
+    return { page, diag, profile: p };
+  }
+
+  /** A new page in the profile's context: diagnostics attached, viewport set, sessionStorage seeded. */
+  private async openPage(p: Profile, viewport?: { width: number; height: number }): Promise<Page> {
+    const page = await p.context!.newPage();
+    p.diag = this.attach(page);
+    p.page = page;
+    // A blank page: nothing to re-lay out yet (a mid-flow resize settles; see resizeAndSettle).
+    if (viewport) await page.setViewportSize(viewport);
+    if (p.sessionSnapshot) {
+      // Seed only an EMPTY sessionStorage on the app's origin, so later
+      // navigations in this page keep whatever the app wrote meanwhile.
+      await page.addInitScript((snap: { origin: string; entries: [string, string][] }) => {
+        try {
+          if (location.origin !== snap.origin || sessionStorage.length > 0) return;
+          for (const [k, v] of snap.entries) sessionStorage.setItem(k, v);
+        } catch {
+          /* storage blocked — nothing to seed */
+        }
+      }, p.sessionSnapshot);
+    }
+    return page;
+  }
+
+  /**
+   * Resize the page, then wait for the layout to follow: until the page sees
+   * the new width, two animation frames (resize events fire at the next
+   * frame, and a framework re-renders after them), then until the DOM has
+   * been still for 300 ms (a debounced resize handler), at most 1.5 s in all.
+   * A measure taken straight after setViewportSize described the previous
+   * width, one step behind.
+   */
+  private async resizeAndSettle(page: Page, viewport: { width: number; height: number }): Promise<void> {
+    await page.setViewportSize(viewport);
+    await page
+      .evaluate(
+        ({ w, quietMs, maxMs }) =>
+          new Promise<void>((resolve) => {
+            const start = performance.now();
+            let last = performance.now();
+            const observer = new MutationObserver(() => (last = performance.now()));
+            const done = () => {
+              observer.disconnect();
+              resolve();
+            };
+            setTimeout(done, maxMs);
+            const frame = () => new Promise((r) => requestAnimationFrame(() => r(undefined)));
+            void (async () => {
+              while (innerWidth !== w && performance.now() - start < 1000) await frame();
+              await frame();
+              await frame();
+              last = performance.now();
+              observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+              const tick = () => (performance.now() - last >= quietMs ? done() : setTimeout(tick, 50));
+              tick();
+            })();
+          }),
+        { w: viewport.width, quietMs: 300, maxMs: 1500 }
+      )
+      .catch(() => {
+        /* page navigating or closed — nothing to wait for */
+      });
   }
 
   /** Snapshot the profile's current page's sessionStorage + URL, then close it. */
@@ -395,12 +526,16 @@ export class BrowserSession {
   }
 
   /**
-   * Run the profile's login pre-step once, on demand. On failure we
-   * deliberately DON'T tear the browser down — that would blank public routes
-   * too. Instead we remember the error and throw only for this authed call, so
-   * public checks keep working and reset_login can retry a fixed credential.
+   * Run the profile's login pre-step once, on demand. A login that fails is
+   * tried once more on a fresh context (no cookies, no storage): a profile's
+   * stale half-signed-in state, where the app skips or breaks its login form,
+   * is the usual cause, and reset_login used to be the only way out. When that
+   * fails too, the error is remembered (instead of retrying a broken
+   * credential on every call) and surfaced to authed calls only — public
+   * calls never consult it — until reset_login. On failure we deliberately
+   * DON'T tear the browser down: that would blank public routes too.
    */
-  private async ensureLoggedIn(p: Profile): Promise<void> {
+  private async loginWithRetry(p: Profile, viewport?: { width: number; height: number }): Promise<void> {
     const login = this.loginFor(p.name);
     if (p.loggedIn || !login) return;
     if (p.loginError) {
@@ -411,15 +546,32 @@ export class BrowserSession {
       );
     }
     try {
-      await this.performLogin(p.page!, login);
-      p.loggedIn = true;
-      // The token the login wrote to sessionStorage must reach later pages.
-      await this.snapshotSession(p, p.page!);
-      await this.observeIdentity(p, p.page!);
-    } catch (err) {
-      p.loginError = errMessage(err);
-      throw err;
+      await this.attemptLogin(p, login);
+      return;
+    } catch {
+      /* one more try, on a fresh context */
     }
+    await p.page?.close().catch(() => {});
+    await p.context?.close().catch(() => {});
+    Object.assign(p, { context: null, page: null, diag: null, sessionSnapshot: null });
+    await this.ensureContext(p);
+    await this.openPage(p, viewport);
+    try {
+      await this.attemptLogin(p, login);
+    } catch (err) {
+      const message = `${errMessage(err)} Tried twice; the second time on a fresh browser context (no cookies or storage).`;
+      p.loginError = message;
+      throw new Error(message);
+    }
+  }
+
+  private async attemptLogin(p: Profile, login: BrowserLoginConfig): Promise<void> {
+    await this.performLogin(p.page!, login);
+    p.loggedIn = true;
+    p.landingUrl = /^https?:/.test(p.page!.url()) ? p.page!.url() : null;
+    // The token the login wrote to sessionStorage must reach later pages.
+    await this.snapshotSession(p, p.page!);
+    await this.observeIdentity(p, p.page!);
   }
 
   /** Whether a `browser.login` flow is configured at all. */
@@ -562,6 +714,10 @@ export class BrowserSession {
    * equivalent of restarting the server, without losing the browser process.
    */
   async resetLogin(opts: { relogin?: boolean; loginAs?: string } = {}): Promise<{ loggedIn: boolean; error?: string }> {
+    return this.exclusive("reset_login", () => this.resetLoginNow(opts));
+  }
+
+  private async resetLoginNow(opts: { relogin?: boolean; loginAs?: string }): Promise<{ loggedIn: boolean; error?: string }> {
     const names = opts.loginAs ? [opts.loginAs] : [...this.profiles.keys()];
     if (opts.loginAs) this.loginFor(opts.loginAs); // validate before tearing anything down
     for (const name of names) await this.dropProfile(name);
@@ -579,6 +735,35 @@ export class BrowserSession {
       }
     }
     return { loggedIn: false };
+  }
+
+  /**
+   * Where `loginAs`'s login landed — the app's own page for that account,
+   * e.g. a role's dashboard with the account's id in its path — and the app
+   * user id its storage holds, signing in first when the profile has not yet.
+   * Route resolution fills a route's id segments from the landing URL, so
+   * `/coach/:id` opens the signed-in coach's own page rather than `/coach/1`.
+   * Empty when no login is configured or the login fails (the call that
+   * follows reports the login error).
+   */
+  async accountContext(loginAs?: string): Promise<{ landingUrl?: string; userId?: string }> {
+    return this.exclusive("sign-in", async () => {
+      const name = loginAs ?? DEFAULT_PROFILE;
+      if (!this.loginFor(name)) return {};
+      const p = this.profile(name);
+      if (!p.loggedIn && !p.loginError) {
+        try {
+          await this.ensurePage({ requireAuth: true, loginAs });
+        } catch {
+          return {};
+        }
+      }
+      const id = p.identity?.user?.id;
+      return {
+        ...(p.landingUrl ? { landingUrl: p.landingUrl } : {}),
+        ...(id != null && id !== "" ? { userId: String(id) } : {}),
+      };
+    });
   }
 
   /** Close a profile's page and context (cookies + storage) and forget it. */
@@ -646,65 +831,92 @@ export class BrowserSession {
    * After an authed call's first navigation: is the session signed out? One
    * shot per page. Two signals, either is enough:
    *  - the page ended on the login page (`browser.login.url`) though the call
-   *    asked for another URL;
+   *    asked for another URL — not counted for the app's root or a page the
+   *    caller says is public, which apps send to their landing page whether
+   *    signed in or not;
    *  - the navigation's real (un-stubbed) API calls answered 401 — all of
    *    them, or at least two that are at least half of them.
    * On a signal: throws SignedOutError when the call may still sign in again.
    * When it already did (and the login succeeded), or an earlier re-login on
    * this session did not clear the signal, nothing is thrown: the page gets a
-   * warning for the result (`stillSignedOut`) and the session is marked so
-   * later calls do not sign in again for it — a correctly signed-in role
-   * whose page calls endpoints it has no access to keeps its screenshot and
-   * apiCalls.
+   * warning for the result (`stillSignedOut`). What is remembered depends on
+   * the signal: 401s mark the whole profile (later calls do not sign in again
+   * for them), the login-page signal only that route (a page this account may
+   * not open says nothing about the rest of the session).
    */
   private checkSignedOut(page: Page, requested: string): void {
     const watch = this.authWatch.get(page);
     if (!watch) return;
     this.authWatch.delete(page);
-    const reason = this.signedOutReason(page, watch, requested);
-    if (!reason) return;
-    if (watch.mode === "relogin") throw new SignedOutError(reason);
-    const where = watch.profile === DEFAULT_PROFILE ? "browser.login" : `browser.profiles.${watch.profile}`;
+    const found = this.signedOutReason(page, watch, requested);
+    if (!found) return;
     const profile = this.profiles.get(watch.profile);
-    if (profile) profile.reloginFutile = true;
+    const routeKnownFutile = found.route != null && !!profile?.futileRoutes.has(found.route);
+    if (watch.mode === "relogin" && !routeKnownFutile) throw new SignedOutError(found.reason);
+    if (watch.mode === "afterRelogin" && profile) {
+      if (found.route != null) profile.futileRoutes.add(found.route);
+      else profile.reloginFutile = true;
+    }
+    const where = watch.profile === DEFAULT_PROFILE ? "browser.login" : `browser.profiles.${watch.profile}`;
     const causes =
       "Likely causes: this account has no access to these calls or this page (expected for a restricted role), " +
       "or the app is rejecting the session. If the session really is broken, call reset_login (it also re-enables " +
       "automatic re-login for this profile).";
+    const later =
+      found.route != null
+        ? "later calls to this page on this session will report this without signing in again (other pages still do)."
+        : "later calls on this session will report this without signing in again.";
     this.signedOutWarning.set(
       page,
       watch.mode === "afterRelogin"
-        ? `Signed in again, but the page still looks signed out: ${reason}. The ${where} login flow ran and passed ` +
-          `its success check, so the login worked. ${causes} Not retried; later calls on this session will report ` +
-          "this without signing in again."
-        : `The page looks signed out: ${reason}. An earlier automatic re-login on this session succeeded without ` +
+        ? `Signed in again, but the page still looks signed out: ${found.reason}. The ${where} login flow ran and passed ` +
+          `its success check, so the login worked. ${causes} Not retried; ${later}`
+        : `The page looks signed out: ${found.reason}. An earlier automatic re-login on this session succeeded without ` +
           `clearing this, so no login was attempted this time. ${causes}`
     );
   }
 
-  private signedOutReason(page: Page, watch: AuthWatch, requested: string): string | undefined {
+  /**
+   * Why the page looks signed out, or undefined. `route` is set when the only
+   * signal is landing on the login page: the requested route, for remembering
+   * that this page bounces this account.
+   */
+  private signedOutReason(page: Page, watch: AuthWatch, requested: string): { reason: string; route?: string } | undefined {
     const route = (u: URL) =>
       u.origin + u.pathname.replace(/\/+$/, "") + (u.hash.startsWith("#/") ? u.hash.split("?")[0].replace(/\/+$/, "") : "");
+    let urlReason: string | undefined;
+    let routeKey: string | undefined;
     try {
       const loginUrl = new URL(toAbsoluteUrl(this.baseUrl, watch.login.url));
       const here = new URL(page.url());
       const target = new URL(requested);
-      if (route(here) === route(loginUrl) && route(target) !== route(loginUrl)) {
-        return `${target.pathname}${target.hash.startsWith("#/") ? target.hash : ""} ended on the login page (${here.pathname}${here.hash.startsWith("#/") ? here.hash.split("?")[0] : ""})`;
+      const root = new URL(this.baseUrl);
+      const isRoot = route(target) === route(new URL(root.origin + root.pathname));
+      if (
+        route(here) === route(loginUrl) &&
+        route(target) !== route(loginUrl) &&
+        !isRoot &&
+        !safeTest(watch.isPublicUrl, requested)
+      ) {
+        urlReason = `${target.pathname}${target.hash.startsWith("#/") ? target.hash : ""} ended on the login page (${here.pathname}${here.hash.startsWith("#/") ? here.hash.split("?")[0] : ""})`;
+        routeKey = route(target);
       }
     } catch {
       /* about:blank or an unparsable URL — no URL signal */
     }
+    let apiReason: string | undefined;
     const diag = this.diagByPage.get(page);
-    if (!diag) return undefined;
-    const answered = diag.requests.slice(watch.mark).filter((r) => isApiRequest(r) && !r.mocked && r.status != null);
-    const unauthorized = answered.filter((r) => r.status === 401);
-    const n = unauthorized.length;
-    if (n > 0 && (n === answered.length || (n >= 2 && n * 2 >= answered.length))) {
-      const paths = [...new Set(unauthorized.map((r) => `${r.method} ${pathOf(r.url)}`))];
-      return `${n} of ${answered.length} API call(s) answered 401 (${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ", …" : ""})`;
+    if (diag) {
+      const answered = diag.requests.slice(watch.mark).filter((r) => isApiRequest(r) && !r.mocked && r.status != null);
+      const unauthorized = answered.filter((r) => r.status === 401);
+      const n = unauthorized.length;
+      if (n > 0 && (n === answered.length || (n >= 2 && n * 2 >= answered.length))) {
+        const paths = [...new Set(unauthorized.map((r) => `${r.method} ${pathOf(r.url)}`))];
+        apiReason = `${n} of ${answered.length} API call(s) answered 401 (${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ", …" : ""})`;
+      }
     }
-    return undefined;
+    if (urlReason) return { reason: urlReason, ...(apiReason ? {} : { route: routeKey }) };
+    return apiReason ? { reason: apiReason } : undefined;
   }
 
   /**
@@ -764,10 +976,12 @@ export class BrowserSession {
    * (console errors/warnings, uncaught exceptions, failed + all network requests).
    */
   async capture(url: string, opts: CaptureOptions = {}): Promise<CaptureResult> {
-    const { result, ...relogin } = await this.withAutoRelogin(opts, (afterRelogin) =>
-      this.captureOnce(url, opts, afterRelogin)
-    );
-    return { ...result, ...relogin };
+    return this.exclusive(`capture ${pathOf(url)}`, async () => {
+      const { result, ...relogin } = await this.withAutoRelogin(opts, (afterRelogin) =>
+        this.captureOnce(url, opts, afterRelogin)
+      );
+      return { ...result, ...relogin };
+    });
   }
 
   private async captureOnce(url: string, opts: CaptureOptions, afterRelogin: boolean): Promise<CaptureResult> {
@@ -778,6 +992,7 @@ export class BrowserSession {
       requireAuth: opts.requireAuth !== false,
       loginAs: opts.loginAs,
       viewport: opts.viewport,
+      isPublicUrl: opts.isPublicUrl,
       afterRelogin,
     });
     // Stubs and body capture go on AFTER login (login traffic is real, and is
@@ -872,6 +1087,7 @@ export class BrowserSession {
 
     return {
       url,
+      finalUrl: currentUrl(page),
       title,
       screenshotPath,
       screenshotBase64: buffer.toString("base64"),
@@ -976,18 +1192,33 @@ export class BrowserSession {
     fn: (page: Page) => Promise<T>,
     opts: PageOptions = {}
   ): Promise<T> {
-    const { result } = await this.withAutoRelogin(opts, async (afterRelogin) => {
-      const { page, profile } = await this.ensurePage({ ...opts, requireAuth: opts.requireAuth !== false, afterRelogin });
-      try {
-        return await fn(page);
-      } finally {
-        // Who the page was signed in as, for the caller's signedInAs().
-        this.lastObservation.set(profile.name, await this.observeIdentity(profile, page));
-        const warning = this.signedOutWarning.get(page);
-        if (warning) this.lastWarning.set(profile.name, warning);
-      }
+    return (await this.withPageDetailed(fn, opts)).result;
+  }
+
+  /**
+   * withPage plus who the page was signed in as and whether it signed in
+   * again — read while still holding the browser, so a call queued behind
+   * this one cannot replace them first.
+   */
+  async withPageDetailed<T>(
+    fn: (page: Page) => Promise<T>,
+    opts: PageOptions = {}
+  ): Promise<{ result: T; signedInAs: SignedInAs } & ReturnType<BrowserSession["reloginInfo"]>> {
+    // `fn` must not call another BrowserSession method that holds the browser (capture, runFlow, withPage): it would wait for itself.
+    return this.exclusive("page", async () => {
+      const { result } = await this.withAutoRelogin(opts, async (afterRelogin) => {
+        const { page, profile } = await this.ensurePage({ ...opts, requireAuth: opts.requireAuth !== false, afterRelogin });
+        try {
+          return await fn(page);
+        } finally {
+          // Who the page was signed in as, for the caller's signedInAs().
+          this.lastObservation.set(profile.name, await this.observeIdentity(profile, page));
+          const warning = this.signedOutWarning.get(page);
+          if (warning) this.lastWarning.set(profile.name, warning);
+        }
+      });
+      return { result, signedInAs: this.signedInAs(opts.loginAs), ...this.reloginInfo(opts.loginAs) };
     });
-    return result;
   }
 
   /**
@@ -1013,10 +1244,12 @@ export class BrowserSession {
     steps: ResolvedFlowStep[],
     opts: FlowOptions = {}
   ): Promise<FlowResult> {
-    const { result, ...relogin } = await this.withAutoRelogin(opts, (afterRelogin) =>
-      this.runFlowOnce(steps, opts, afterRelogin)
-    );
-    return { ...result, ...relogin };
+    return this.exclusive(`flow of ${steps.length} step(s)`, async () => {
+      const { result, ...relogin } = await this.withAutoRelogin(opts, (afterRelogin) =>
+        this.runFlowOnce(steps, opts, afterRelogin)
+      );
+      return { ...result, ...relogin };
+    });
   }
 
   private async runFlowOnce(steps: ResolvedFlowStep[], opts: FlowOptions, afterRelogin: boolean): Promise<FlowResult> {
@@ -1028,6 +1261,7 @@ export class BrowserSession {
       requireAuth: opts.requireAuth !== false,
       loginAs: opts.loginAs,
       viewport: opts.viewport,
+      isPublicUrl: opts.isPublicUrl,
       afterRelogin,
     });
     const flowMark = this.markDiag(diag);
@@ -1098,8 +1332,9 @@ export class BrowserSession {
     const waitUntil = step.waitUntil ?? defaultWaitUntil ?? "quiet";
 
     const measurements: Measurement[] = [];
+    let current: FlowAction | undefined;
     try {
-      if (step.viewport) await page.setViewportSize(step.viewport);
+      if (step.viewport) await this.resizeAndSettle(page, step.viewport);
       if (step.url) {
         pendingRequests = await this.navigate(page, step.url, waitUntil);
         performed.push(
@@ -1109,10 +1344,14 @@ export class BrowserSession {
         );
       }
       for (const action of step.actions || []) {
+        current = action;
         const out = await runAction(page, action, this.actionContext());
         if (out?.measurement) measurements.push(out.measurement);
-        performed.push(describeAction(action, out?.detail));
+        performed.push(
+          describeAction(action, out?.detail) + (action.revealOf ? ` (to reveal section "${action.revealOf.section}")` : "")
+        );
       }
+      current = undefined;
       if (step.actions?.length && waitUntil === "quiet") {
         pendingRequests = (await this.waitForQuiet(page)) ?? pendingRequests;
       }
@@ -1121,6 +1360,15 @@ export class BrowserSession {
       // so the caller signs in again and restarts the flow.
       if (err instanceof SignedOutError) throw err;
       error = errMessage(err);
+      const reveal = current?.revealOf;
+      if (reveal) {
+        error =
+          `Revealing section "${reveal.section}" failed: ${error}` +
+          (reveal.inferred
+            ? " The reveal selector was inferred from the section's value (its switch is a child component's event); " +
+              "if the control's label differs, click it with your own action instead of `section`."
+            : "");
+      }
     }
 
     const settle = step.settleMs ?? defaultSettleMs;
@@ -1145,9 +1393,11 @@ export class BrowserSession {
     return {
       label: step.label,
       url: step.url,
+      finalUrl: currentUrl(page),
       title: await page.title().catch(() => ""),
       performed,
       error,
+      ...(step.warning ? { warning: step.warning } : {}),
       screenshotPath,
       screenshotBase64,
       consoleErrors,
@@ -1341,6 +1591,24 @@ export class BrowserSession {
 function mockRouter(mockApi: unknown, baseDir: string): MockRouter | undefined {
   if (mockApi == null || (Array.isArray(mockApi) && mockApi.length === 0)) return undefined;
   return new MockRouter(compileMocks(mockApi, { baseDir }));
+}
+
+/** A caller's URL predicate, false when absent or when it throws. */
+function safeTest(fn: ((url: string) => boolean) | undefined, url: string): boolean {
+  try {
+    return !!fn?.(url);
+  } catch {
+    return false;
+  }
+}
+
+/** The page's location.href, or undefined when it cannot be read (closed). */
+function currentUrl(page: Page): string | undefined {
+  try {
+    return page.isClosed() ? undefined : page.url();
+  } catch {
+    return undefined;
+  }
 }
 
 /** URL → pathname, for a message. */

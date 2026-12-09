@@ -47,6 +47,8 @@ interface App {
   loginBroken: boolean;
   /** A page path that redirects to /login even for a valid session (a page this account may not open). */
   bounce: string;
+  /** When true, `/` redirects to /login for everyone (an app whose root is its public landing page). */
+  rootToLogin: boolean;
 }
 
 const LOGIN_PAGE = (broken: boolean) => `<!doctype html><title>login</title>
@@ -68,7 +70,7 @@ async function app(gate: "redirect" | "api"): Promise<App> {
   const valid = new Set<string>();
   let seq = 0;
   const state: App = {
-    base: "", logins: [], navs: [], adds: 0, deadSessions: false, loginBroken: false, bounce: "",
+    base: "", logins: [], navs: [], adds: 0, deadSessions: false, loginBroken: false, bounce: "", rootToLogin: false,
     expire: () => valid.clear(),
     close: async () => {
       for (const s of sockets) s.destroy();
@@ -105,7 +107,17 @@ async function app(gate: "redirect" | "api"): Promise<App> {
       return res.end(JSON.stringify(url.pathname === "/api/me" ? { user: decodeURIComponent(sid!.split(".")[0]) } : { items: [1, 2] }));
     }
     state.navs.push(url.pathname);
-    if (url.pathname === "/login") return html(LOGIN_PAGE(state.loginBroken));
+    // A cookie a public page left behind that breaks the login form (stale half-signed-in state).
+    const stale = /(?:^|;\s*)stale=1/.test(req.headers.cookie || "");
+    if (url.pathname === "/login") return html(LOGIN_PAGE(state.loginBroken || stale));
+    if (url.pathname === "/poison") {
+      res.writeHead(200, { "set-cookie": "stale=1; Path=/", "content-type": "text/html" });
+      return res.end("<!doctype html><title>poison</title>");
+    }
+    if (url.pathname === "/" && state.rootToLogin) {
+      res.writeHead(302, { location: "/login" });
+      return res.end();
+    }
     if (url.pathname === "/public") return html("<!doctype html><title>public</title>");
     if (gate === "redirect" && (!authed || url.pathname === state.bounce)) {
       res.writeHead(302, { location: "/login" });
@@ -430,4 +442,83 @@ test("check_page, capture_flow and inspect_rendered_page report reloggedIn throu
     await fx.close();
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+// ── ECS-983: what is and is not a signed-out signal; a login retried on a fresh context ─────────────
+
+test("the app's root sent to the login page is not a signed-out signal, and does not mark the session", async () => {
+  await withApp("redirect", async ({ session, app }) => {
+    await session.capture(`${app.base}/orders`, {});
+    app.rootToLogin = true;
+    const root = await session.capture(`${app.base}/`, {});
+    assert.equal(root.title, "login", "the page as the app served it");
+    assert.deepEqual([root.reloggedIn, root.stillSignedOut, root.warning], [undefined, undefined, undefined]);
+    assert.equal(app.logins.length, 1, "no re-login for /");
+    // The session is not marked: a real expiry is still noticed and fixed.
+    app.expire();
+    const orders = await session.capture(`${app.base}/orders`, {});
+    assert.deepEqual([orders.title, orders.reloggedIn, orders.stillSignedOut], ["orders 200,200", true, undefined]);
+    const flow = await session.runFlowDetailed([{ label: "root", url: `${app.base}/`, noScreenshot: true }], {});
+    assert.deepEqual([flow.reloggedIn, flow.stillSignedOut], [undefined, undefined]);
+    assert.equal(flow.steps[0].finalUrl, `${app.base}/login`, "the step says where it ended");
+  });
+});
+
+test("a page the caller calls public, sent to the login page, is not a signed-out signal", async () => {
+  await withApp("redirect", async ({ session, app }) => {
+    await session.capture(`${app.base}/orders`, {});
+    app.bounce = "/promo";
+    const isPublicUrl = (u: string) => new URL(u).pathname === "/promo";
+    const r = await session.capture(`${app.base}/promo`, { isPublicUrl });
+    assert.deepEqual([r.title, r.reloggedIn, r.stillSignedOut], ["login", undefined, undefined]);
+    assert.equal(app.logins.length, 1);
+  });
+});
+
+test("a URL-only signal after a working re-login marks only that page: other pages still sign in again", async () => {
+  await withApp("redirect", async ({ session, app }) => {
+    await session.capture(`${app.base}/orders`, {});
+    app.bounce = "/orders";
+    app.expire();
+    const bounced = await session.capture(`${app.base}/orders`, {});
+    assert.deepEqual([bounced.reloggedIn, bounced.stillSignedOut], [true, true]);
+    assert.match(bounced.warning ?? "", /later calls to this page on this session will report this without signing in again \(other pages still do\)/);
+    assert.equal(app.logins.length, 2);
+
+    // Same page: warned, no login.
+    const again = await session.capture(`${app.base}/orders`, {});
+    assert.deepEqual([again.reloggedIn, again.stillSignedOut], [undefined, true]);
+    assert.equal(app.logins.length, 2);
+
+    // Another page, after a real expiry: signs in again (the profile was not marked).
+    app.expire();
+    const home = await session.capture(`${app.base}/home`, {});
+    assert.deepEqual([home.title, home.reloggedIn, home.stillSignedOut], ["home", true, undefined]);
+    assert.equal(app.logins.length, 3);
+  });
+});
+
+test("a login that fails on stale profile state is retried once on a fresh context", async () => {
+  await withApp("redirect", async ({ session, app }) => {
+    // A public call leaves a cookie in the default profile's context that breaks the login form.
+    const poison = await session.capture(`${app.base}/poison`, { requireAuth: false });
+    assert.equal(poison.title, "poison");
+    const r = await session.capture(`${app.base}/orders`, {});
+    assert.equal(r.title, "orders 200,200", "signed in on the second try, on a fresh context");
+    assert.deepEqual(app.logins, ["ada@example.test"]);
+    assert.equal(r.signedInAs?.loggedIn, true);
+  });
+});
+
+test("a login that fails twice says so, and later calls refuse until reset_login", async () => {
+  await withApp("redirect", async ({ session, app }) => {
+    app.loginBroken = true;
+    await assert.rejects(session.capture(`${app.base}/orders`, {}), /Login pre-step failed .*Tried twice; the second time on a fresh browser context/s);
+    const navsToLogin = app.navs.filter((n) => n === "/login").length;
+    assert.equal(navsToLogin, 2, "two attempts");
+    await assert.rejects(session.capture(`${app.base}/orders`, {}), /Login is unavailable: .*Tried twice.*call reset_login/s);
+    assert.equal(app.navs.filter((n) => n === "/login").length, 2, "no third attempt until reset_login");
+    app.loginBroken = false;
+    assert.deepEqual(await session.resetLogin({ relogin: true }), { loggedIn: true });
+  });
 });

@@ -68,6 +68,8 @@ export interface BodyCaptureReport {
 
 export interface CaptureResult {
   url: string;
+  /** The page's location.href when the call ended (after redirects and actions). */
+  finalUrl?: string;
   title: string;
   /** Absolute path to the PNG screenshot on disk. */
   screenshotPath: string;
@@ -141,6 +143,8 @@ export interface CaptureOptions {
   requireAuth?: boolean;
   /** A `browser.profiles` name to log in as (own context); omitted = browser.login. */
   loginAs?: string;
+  /** Is a URL a public page (landing on the login page from it is then no signed-out signal)? See PageOptions. */
+  isPublicUrl?: (url: string) => boolean;
   /** Viewport for this call only. */
   viewport?: { width: number; height: number };
   /** Selectors to measure (read-only) after load/actions/settle. */
@@ -295,6 +299,12 @@ export interface FlowAction {
    * a bundled fixture chosen by the input's `accept` (PNG, JPEG or MP4).
    */
   files?: string[];
+  /**
+   * Internal: set on a click the server added to reveal a `section`, so a
+   * failure says which section it was revealing and whether the selector was
+   * inferred. Never part of the tool schema.
+   */
+  revealOf?: { section: string; inferred?: boolean };
 }
 
 /** What a read-only `measure` action reports for one selector. */
@@ -316,8 +326,23 @@ export interface Measurement {
     overflowsX: boolean;
     styles: Record<string, string>;
   }>;
-  /** Page-level context: viewport, scroll position, and whether the whole page overflows horizontally. */
-  page: { viewportWidth: number; viewportHeight: number; scrollX: number; scrollY: number; scrollWidth: number; horizontalOverflow: boolean };
+  /**
+   * Page-level context: viewport, scroll position, and whether the whole page
+   * overflows horizontally. When html or body clips horizontal overflow
+   * (`overflow-x: hidden | clip`), `clippedX` names which, and overflow means
+   * a visible element sticks out past the right edge (`overflowingElements`,
+   * up to 3) — not merely `scrollWidth > viewportWidth`.
+   */
+  page: {
+    viewportWidth: number;
+    viewportHeight: number;
+    scrollX: number;
+    scrollY: number;
+    scrollWidth: number;
+    horizontalOverflow: boolean;
+    clippedX?: "html" | "body";
+    overflowingElements?: string[];
+  };
 }
 
 /** One step of a flow, already resolved to a concrete URL (if it navigates). */
@@ -337,16 +362,22 @@ export interface ResolvedFlowStep {
   reopened?: boolean;
   /** Resize the flow's page to this viewport before this step (persists for later steps). */
   viewport?: { width: number; height: number };
+  /** Reported on the step: e.g. its `section` could not be revealed. */
+  warning?: string;
 }
 
 export interface FlowStepResult {
   label: string;
   url?: string;
+  /** The page's location.href when the step ended (after redirects, router.replace, a click that navigated). */
+  finalUrl?: string;
   title: string;
   /** Human-readable list of what was navigated/clicked/filled, in order. */
   performed: string[];
   /** Set if navigation or an action failed; the screenshot shows the failure state. */
   error?: string;
+  /** Something the step did not do as asked without failing, e.g. a `section` it could not reveal. */
+  warning?: string;
   screenshotPath?: string;
   screenshotBase64?: string;
   /** Diagnostics produced *during this step only*. */

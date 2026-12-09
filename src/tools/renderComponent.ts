@@ -3,7 +3,8 @@ import type { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import type { ComponentScanner } from "../scanner/componentScanner.js";
 import type { CacheManager } from "../cache/cacheManager.js";
 import type { BrowserConfig } from "../types.js";
-import { resolveRoute } from "../browser/resolveRoute.js";
+import { publicUrlCheck, resolveRoute } from "../browser/resolveRoute.js";
+import { getRouteMap } from "./getRouteMap.js";
 import { captureResponse, diagnostics, type McpContentResult } from "../browser/response.js";
 import type { ApiMock } from "../browser/types.js";
 
@@ -43,6 +44,8 @@ export async function renderComponent(
       params: args.params,
       defaultParams: browserConfig.routeParams,
       ...(args.file ? { file: args.file } : {}),
+      // Resolved after sign-in: an id segment the account's own page carries (`/coach/:id`) is filled from it.
+      ...(args.public ? {} : { account: () => session.accountContext(args.loginAs) }),
     },
     routeAnalyzer,
     scanner,
@@ -50,6 +53,7 @@ export async function renderComponent(
   );
 
   const capture = await session.capture(resolved.url, {
+    isPublicUrl: publicUrlCheck(await getRouteMap(routeAnalyzer, scanner, cache)),
     label: resolved.component,
     fullPage: args.fullPage,
     settleMs: args.settleMs,
@@ -68,6 +72,13 @@ export async function renderComponent(
     notes.push(
       "Rendered with login skipped (public:true), but this route is marked protected — " +
         "expect a login/redirect. Drop public to render it authenticated."
+    );
+  }
+  if (resolved.accountParams?.length) {
+    notes.push(
+      `Filled ${resolved.accountParams.join(", ")} from the signed-in account's own page (where its login landed): ` +
+        resolved.accountParams.map((p) => `${p}=${resolved.filledParams[p]}`).join(", ") +
+        ". Pass \"params\" to open another record."
     );
   }
   if (resolved.guessedParams.length) {
@@ -94,6 +105,12 @@ export async function renderComponent(
           "state — the target is NOT on screen. Run capture_flow with captureFlowSteps (replace any " +
           "<TODO> selector) to open it."
       );
+      for (const h of resolved.mountPath.filter((x) => x.opensByQuery)) {
+        notes.push(
+          `${h.component} may also open from the URL: ${h.opensByQuery!.readIn} reads ?${h.opensByQuery!.key}= — ` +
+            `add ${h.opensByQuery!.key}=<an existing record's id> to the first step's url (take an id from the list's apiCalls).`
+        );
+      }
     } else {
       notes.push(`No route renders "${args.component}" directly; reached via ${path} (all hops revealed by URL/section).`);
     }
@@ -124,6 +141,8 @@ export async function renderComponent(
         routePath: resolved.routePath,
         url: resolved.url,
         filledParams: resolved.filledParams,
+        ...(resolved.guessedParams.length ? { guessedParams: resolved.guessedParams } : {}),
+        ...(resolved.accountParams?.length ? { accountParams: resolved.accountParams } : {}),
         isProtected: resolved.isProtected,
         ...(resolved.viewSection ? { viewSection: resolved.viewSection } : {}),
         ...(resolved.mountPath ? { mountPath: resolved.mountPath, targetMounted: !resolved.stateGated } : {}),
