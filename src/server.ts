@@ -8,44 +8,39 @@ import {
 import path from "path";
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
-import { loadConfig } from "./config/configLoader.js";
-import { loadWorkspaceDotEnv } from "./config/dotenv.js";
-import { ComponentScanner } from "./scanner/componentScanner.js";
-import { PropParser } from "./parser/propParser.js";
-import { CacheManager } from "./cache/cacheManager.js";
-import { RouteAnalyzer } from "./analyzer/routeAnalyzer.js";
-import { BrowserSession } from "./browser/session.js";
-import { CATALOG_TOOLS } from "./server/toolDefs.catalog.js";
-import { BROWSER_TOOLS } from "./server/toolDefs.browser.js";
-import { dispatchToolCall, type ToolContext } from "./server/dispatch.js";
+import { loadDotEnvFiles } from "./config/dotenv.js";
+import { ALL_TOOLS, SERVER_INSTRUCTIONS } from "./server/toolDefs.js";
+import { dispatchTargetedCall } from "./server/dispatch.js";
+import { WorkspaceRegistry } from "./server/workspaces.js";
+import { resolveSessionRoot } from "./root/rootResolver.js";
 import { withCallLog } from "./server/callLog.js";
-import { checkoutGitInfo } from "./root/gitInfo.js";
 
-// Get workspace root from env, CLI arg, or fall back to parent of mcp-server directory
+// The configured workspace root: env, CLI arg, or (unset) the session's cwd /
+// the parent of the mcp-server directory. A session started inside a git
+// worktree of the configured repository is answered from that worktree.
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const WORKSPACE_ROOT = path.resolve(
-  process.env.WORKSPACE_ROOT || process.argv[2] || path.resolve(__dirname, "../../")
-);
+const CONFIGURED_ROOT = process.env.WORKSPACE_ROOT || process.argv[2];
+const session = resolveSessionRoot({
+  configured: CONFIGURED_ROOT ? path.resolve(CONFIGURED_ROOT) : undefined,
+  cwd: process.cwd(),
+  fallback: path.resolve(__dirname, "../../"),
+  followWorktree: !/^(0|false|off)$/i.test(process.env.ATLAS_FOLLOW_WORKTREE ?? ""),
+});
+const WORKSPACE_ROOT = session.root;
 
-loadWorkspaceDotEnv(WORKSPACE_ROOT);
+// A worktree normally has no .env (gitignored): the configured checkout's is
+// the fallback for `${ENV_VAR}` login credentials. Existing values are kept.
+loadDotEnvFiles([WORKSPACE_ROOT, ...(session.configured && session.configured !== WORKSPACE_ROOT ? [session.configured] : [])]);
 
-// Load configuration and wire up the services every tool handler shares.
-const config = await loadConfig(WORKSPACE_ROOT);
-const browserConfig = config.browser || {};
-const browser = new BrowserSession(WORKSPACE_ROOT, browserConfig);
-const ctx: ToolContext = {
-  workspaceRoot: WORKSPACE_ROOT,
-  config,
-  browserConfig,
-  scanner: new ComponentScanner(WORKSPACE_ROOT, config),
-  parser: new PropParser(),
-  cache: new CacheManager(),
-  routeAnalyzer: new RouteAnalyzer(WORKSPACE_ROOT, config),
-  browser,
-};
+// One set of services (config, catalog, watcher, browser) per checkout; the
+// session's is loaded now, another worktree's when a call first names it.
+const registry = new WorkspaceRegistry(session);
+const { ctx, release: releaseStartup } = await registry.acquire();
+releaseStartup();
+const { config, browserConfig, browser } = ctx;
 
-const TOOLS = [...CATALOG_TOOLS, ...BROWSER_TOOLS];
+const TOOLS = ALL_TOOLS;
 
 // package.json is the single source of truth for the version — it sits one
 // level above this module in both the src/ (dev) and dist/ (built) layouts.
@@ -56,35 +51,26 @@ const { version: VERSION } = JSON.parse(
 // Create MCP server
 const server = new Server(
   { name: "atlas-ui", version: VERSION },
-  { capabilities: { tools: {} } }
+  { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS }
 );
-
-// Setup file watcher for cache invalidation. server_info {refresh:true}
-// swaps in a scanner built from the reloaded config, then restarts this.
-let stopWatching: (() => void) | null = null;
-
-async function startWatcher(): Promise<void> {
-  stopWatching?.();
-  stopWatching = await ctx.scanner.watch(() => {
-    console.error("File change detected, invalidating cache...");
-    ctx.cache.invalidateCatalog();
-  });
-}
-ctx.restartWatcher = startWatcher;
-startWatcher().catch((err) => console.error("File watcher failed to start:", err));
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
+  let answeredBy = { targetRoot: WORKSPACE_ROOT, branch: null as string | null };
   return withCallLog(
     {
       tool: name,
       args,
       version: VERSION,
-      answeredBy: () => ({ targetRoot: WORKSPACE_ROOT, branch: checkoutGitInfo(WORKSPACE_ROOT).branch }),
+      answeredBy: () => answeredBy,
     },
-    () => dispatchToolCall(name, args, ctx)
+    async () => {
+      const out = await dispatchTargetedCall(name, args, registry);
+      answeredBy = out.answeredBy;
+      return out.response;
+    }
   );
 });
 
@@ -93,7 +79,7 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
   console.error("Atlas UI MCP Server running on stdio");
-  console.error(`Workspace: ${WORKSPACE_ROOT}`);
+  console.error(`Workspace: ${WORKSPACE_ROOT} (${session.source})`);
   console.error(`Config: ${JSON.stringify({
     scanTargets: config.scanTargets?.length,
     routeFiles: config.routeFiles,
@@ -108,8 +94,7 @@ async function main() {
 
 // Cleanup on exit
 function shutdown() {
-  stopWatching?.();
-  browser.close().finally(() => process.exit(0));
+  registry.closeAll().finally(() => process.exit(0));
 }
 
 process.on("SIGINT", shutdown);

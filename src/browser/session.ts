@@ -226,7 +226,13 @@ export class BrowserSession {
 
   constructor(
     private readonly workspaceRoot: string,
-    private config: BrowserConfig
+    private config: BrowserConfig,
+    /**
+     * A dev-server origin that replaces `config.devServerUrl` for this
+     * session (a per-call `baseUrl`). It survives updateConfig(): a config
+     * reload must not send this session back to the configured server.
+     */
+    private readonly baseUrlOverride?: string
   ) {
     this.outputDirAbs = path.resolve(
       workspaceRoot,
@@ -289,7 +295,7 @@ export class BrowserSession {
   }
 
   get baseUrl(): string {
-    return this.config.devServerUrl || "http://localhost:5173";
+    return this.baseUrlOverride || this.config.devServerUrl || "http://localhost:5173";
   }
 
   private lastProbe: { at: number; probe: DevServerProbe } | null = null;
@@ -321,6 +327,22 @@ export class BrowserSession {
     const login = this.config.profiles?.[name];
     if (!login) {
       const known = Object.keys(this.config.profiles ?? {});
+      const VAR = name.replace(/[^A-Za-z0-9]+/g, "_").toUpperCase();
+      const example = JSON.stringify({
+        browser: {
+          profiles: {
+            [name]: {
+              url: this.config.login?.url ?? "/login",
+              actions: [
+                { type: "fill", selector: "<email input>", text: `\${${VAR}_EMAIL}` },
+                { type: "fill", selector: "<password input>", text: `\${${VAR}_PASSWORD}` },
+                { type: "click", selector: "<submit button>" },
+              ],
+              successUrlIncludes: "<a URL part only a signed-in page has>",
+            },
+          },
+        },
+      });
       throw new Error(
         `Unknown loginAs "${name}". ` +
           (known.length

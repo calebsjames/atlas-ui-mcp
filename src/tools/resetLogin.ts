@@ -34,9 +34,10 @@ export async function resetLogin(
   // targets/aliases feed the scanner, which is deliberately left untouched.
   let configReloaded = false;
   try {
-    const fresh = await loadConfig(ctx.workspaceRoot);
+    const fresh = await loadConfig(ctx.workspaceRoot, ctx.configuredRoot);
     ctx.browserConfig = fresh.browser || {};
-    session.updateConfig(ctx.browserConfig);
+    if (ctx.applyBrowserConfig) ctx.applyBrowserConfig(ctx.browserConfig);
+    else session.updateConfig(ctx.browserConfig);
     configReloaded = true;
   } catch {
     // Unreadable config: keep the startup config rather than failing the reset.

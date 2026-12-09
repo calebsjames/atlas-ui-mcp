@@ -10,6 +10,7 @@ import { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import { ensureCatalog, countByLayer } from "./shared.js";
 import { probeDevServer } from "../browser/preflight.js";
 import { errMessage } from "../util.js";
+import { checkoutGitInfo } from "../root/gitInfo.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -24,7 +25,15 @@ export interface ServerInfo {
   git: { sha: string; dirty: boolean; changedFiles: number } | null;
   build: { builtAt?: string; module: string; processStartedAt: string; stale?: string };
   workspaceRoot: string;
+  /** The checkout this answer describes: branch, commit, why it was chosen. */
+  checkout: { root: string; source: string; branch: string | null; head: string | null; dirtyFiles: number | null };
+  /** The session's checkout and the repository's worktrees (each selectable with `root`). */
+  roots?: unknown;
   config: {
+  /** The checkout this answer describes: branch, commit, why it was chosen. */
+  checkout: { root: string; source: string; branch: string | null; head: string | null; dirtyFiles: number | null };
+  /** The session's checkout and the repository's worktrees (each selectable with `root`). */
+  roots?: unknown;
     scanTargets: number;
     fallbackScan: boolean;
     routeFiles: string[];
@@ -80,7 +89,19 @@ export async function serverInfo(args: { refresh?: boolean }, ctx: ToolContext):
     git,
     build,
     workspaceRoot: ctx.workspaceRoot,
+    checkout: {
+      root: ctx.workspaceRoot,
+      source: ctx.rootSource ?? "configured workspace root",
+      ...checkoutGitInfo(ctx.workspaceRoot),
+    },
+    ...(ctx.describeRoots ? { roots: ctx.describeRoots() } : {}),
     config: {
+    checkout: {
+      root: ctx.workspaceRoot,
+      source: ctx.rootSource ?? "configured workspace root",
+      ...checkoutGitInfo(ctx.workspaceRoot),
+    },
+    ...(ctx.describeRoots ? { roots: ctx.describeRoots() } : {}),
       scanTargets: ctx.config.scanTargets?.length ?? 0,
       fallbackScan: ctx.config.fallbackScan !== false,
       routeFiles: ctx.config.routeFiles ?? [],
@@ -110,10 +131,11 @@ export async function serverInfo(args: { refresh?: boolean }, ctx: ToolContext):
 async function refresh(ctx: ToolContext): Promise<NonNullable<ServerInfo["refreshed"]>> {
   const start = Date.now();
   try {
-    const config = await loadConfig(ctx.workspaceRoot);
+    const config = await loadConfig(ctx.workspaceRoot, ctx.configuredRoot);
     ctx.config = config;
     ctx.browserConfig = config.browser || {};
-    ctx.browser.updateConfig(ctx.browserConfig);
+    if (ctx.applyBrowserConfig) ctx.applyBrowserConfig(ctx.browserConfig);
+    else ctx.browser.updateConfig(ctx.browserConfig);
     ctx.scanner = new ComponentScanner(ctx.workspaceRoot, config);
     ctx.routeAnalyzer = new RouteAnalyzer(ctx.workspaceRoot, config);
     ctx.cache.invalidateCatalog();

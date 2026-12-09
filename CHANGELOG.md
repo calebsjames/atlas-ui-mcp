@@ -15,6 +15,38 @@
   never written. Local file only; a write failure never affects the call.
   See README → Call log.
 
+- **Git worktrees.** The server was started with one workspace path, and
+  every worktree of a repository inherits the same MCP config, so a session
+  working in a worktree was answered about the main checkout's code.
+  - A server started inside a linked worktree of the configured repository
+    now answers from that worktree (`ATLAS_FOLLOW_WORKTREE=0` opts out).
+  - Every tool takes **`root`**: another worktree's path, directory name or
+    branch, checked against `git worktree list`; anything else is refused.
+  - Every response ends with a **`meta`** item: `workspaceRoot`, `branch`,
+    `head`, `dirtyFiles`, `source`, `catalogScannedAt`. The tool's own result
+    is unchanged.
+  - Config, catalog cache and file watcher are per checkout: one watcher per
+    checkout, started on first use; at most three extra checkouts stay
+    loaded (least recently used is dropped, as is a removed worktree).
+  - A worktree without its own `.atlas-ui.json` / `.env` uses the configured
+    checkout's.
+  - `server_info` reports `checkout` and `roots` (the worktrees).
+- **Browser tools know which checkout the dev server serves.** A browser
+  result's `meta.devServer` names the checkout the process on the dev-server
+  port runs from; when it is not the checkout whose source answered,
+  `meta.warning` starts with `MIXED CHECKOUTS`, and when it cannot tell for a
+  call that chose its checkout, it says so. New per-call **`baseUrl`**
+  (browser tools, `server_info`) drives another local dev server; loopback
+  origins only. Each base URL has its own browser session.
+- **Server instructions** describing `root`, `meta` and `baseUrl`.
+
+### Changed
+
+- With no workspace configured, the server uses the git checkout it was
+  started in (when it has a `package.json`) before falling back to the
+  directory two levels above the server.
+- The workspace root is reported as its real path (symlinks resolved).
+
 ### Fixed
 
 - **Stopping the file watcher did not release its file watches.** The stop

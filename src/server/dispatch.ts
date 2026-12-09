@@ -32,6 +32,10 @@ import { captureFlow } from "../tools/captureFlow.js";
 import { inspectRenderedPage } from "../tools/inspectRenderedPage.js";
 import { whatsAffected } from "../tools/whatsAffected.js";
 import { serverInfo } from "../tools/serverInfo.js";
+import { CallTargetError, type WorkspaceRegistry } from "./workspaces.js";
+import { responseMeta, withMeta } from "./meta.js";
+import { checkoutGitInfo } from "../root/gitInfo.js";
+import type { ListenerInfo } from "../root/listener.js";
 
 /** Everything a tool handler might need, wired up once at startup. */
 export interface ToolContext {
@@ -43,8 +47,16 @@ export interface ToolContext {
   cache: CacheManager;
   routeAnalyzer: RouteAnalyzer;
   browser: BrowserSession;
-  /** Restart the file watcher after a refresh swaps in a new scanner (set by server.ts). */
+  /** Restart the file watcher after a refresh swaps in a new scanner (set by the workspace registry). */
   restartWatcher?: () => Promise<void>;
+  /** Why this checkout answers (session worktree, configured root, per-call root). */
+  rootSource?: string;
+  /** The configured workspace root when it is not this one: its .atlas-ui.json is the fallback config. */
+  configuredRoot?: string;
+  /** Push a reloaded browser config to every browser session of this workspace (one per dev-server URL). */
+  applyBrowserConfig?: (config: BrowserConfig) => void;
+  /** The session's checkout, the repository's worktrees and which of them are loaded (server_info). */
+  describeRoots?: () => unknown;
 }
 
 type ToolArgs = Record<string, unknown> | undefined;
@@ -339,7 +351,7 @@ export async function dispatchToolCall(name: string, args: ToolArgs, ctx: ToolCo
       if (!probe.reachable || (probe.status ?? 0) >= 500) {
         throw new Error(
           `The dev server is not serving the app — ${describeProbe(probe)}. Start it (or fix ` +
-            "browser.devServerUrl in .atlas-ui.json), then retry. Static tools still work."
+            "browser.devServerUrl in .atlas-ui.json, or pass baseUrl for another local dev server), then retry. Static tools still work."
         );
       }
     }
@@ -365,5 +377,67 @@ export async function dispatchToolCall(name: string, args: ToolArgs, ctx: ToolCo
       ],
       isError: true,
     };
+  }
+}
+
+/** Tools that accept a per-call `baseUrl` (another local dev server). */
+const BASE_URL_TOOLS = new Set([...RUNTIME_TOOLS, "server_info"]);
+
+export interface TargetedResult {
+  response: { content: unknown[]; isError?: boolean };
+  /** The checkout that answered: for the call log. */
+  answeredBy: { targetRoot: string; branch: string | null };
+}
+
+/**
+ * Run one tool call against the checkout it names. `root` (any tool) selects
+ * another worktree of the session's repository; `baseUrl` (browser tools)
+ * drives another local dev server. Both are taken off the arguments here, so
+ * tool handlers never see them. Every response gets a trailing `meta` item
+ * naming the checkout that answered; a browser call also says which checkout
+ * the dev server runs from, and warns when the two differ.
+ */
+export async function dispatchTargetedCall(
+  name: string,
+  args: ToolArgs,
+  registry: WorkspaceRegistry,
+  opts: { findListener?: (port: number) => ListenerInfo | null } = {}
+): Promise<TargetedResult> {
+  const { root, baseUrl, ...rest } = (args ?? {}) as Record<string, unknown>;
+  const sessionRoot = registry.session.root;
+  const fail = (message: string): TargetedResult => ({
+    response: withMeta(
+      { content: [{ type: "text", text: serializeResult({ error: message }) }], isError: true },
+      { workspaceRoot: sessionRoot, source: registry.session.source, note: "the call was refused before any checkout answered" }
+    ),
+    answeredBy: { targetRoot: sessionRoot, branch: checkoutGitInfo(sessionRoot).branch },
+  });
+
+  if (baseUrl !== undefined && !BASE_URL_TOOLS.has(name)) {
+    return fail(`baseUrl applies to the browser tools only (${[...RUNTIME_TOOLS].join(", ")}); ${name} reads source and takes root.`);
+  }
+  let acquired: Awaited<ReturnType<WorkspaceRegistry["acquire"]>>;
+  try {
+    acquired = await registry.acquire(root, baseUrl);
+  } catch (err) {
+    if (err instanceof CallTargetError) return fail(err.message);
+    return fail(`Could not load the workspace: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const { ctx, release } = acquired;
+  try {
+    const response = await dispatchToolCall(name, args === undefined ? undefined : rest, ctx);
+    const explicitTarget = (root !== undefined && root !== null && root !== "") || (baseUrl !== undefined && baseUrl !== null && baseUrl !== "");
+    let meta: object;
+    try {
+      meta = responseMeta(ctx, { runtime: RUNTIME_TOOLS.has(name), explicitTarget, findListener: opts.findListener });
+    } catch {
+      meta = { workspaceRoot: ctx.workspaceRoot };
+    }
+    return {
+      response: withMeta(response, meta),
+      answeredBy: { targetRoot: ctx.workspaceRoot, branch: checkoutGitInfo(ctx.workspaceRoot).branch },
+    };
+  } finally {
+    release();
   }
 }

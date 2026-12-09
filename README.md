@@ -94,7 +94,27 @@ Add to your project's `.mcp.json` (or `~/.claude/mcp.json` for global):
 }
 ```
 
-`WORKSPACE_ROOT` tells the server where your project lives. You can also pass it as a CLI arg (`node dist/server.js /path/to/project`). If neither is set, it defaults to two directories up from the server because that's where mine lives. Feel free to update if you have a common folder for MCPs.
+`WORKSPACE_ROOT` tells the server where your project lives. You can also pass it as a CLI arg (`node dist/server.js /path/to/project`). If neither is set, the server uses the git checkout it was started in (when that has a `package.json`), and otherwise two directories up from the server because that's where mine lives.
+
+## Git worktrees: which checkout answers
+
+An MCP config names one path, and every git worktree of the repository carries the same config. Without help, a session working in a worktree is answered about the main checkout's code. So:
+
+- **The session's own worktree answers.** When the server is started inside a linked worktree of the configured repository (same git common directory, different working tree), that worktree is the workspace. Nothing to configure; the tracked config keeps naming the main checkout. `ATLAS_FOLLOW_WORKTREE=0` turns this off.
+- **`root` on any tool selects another worktree** for that call: its absolute path, its directory name, or its branch, exactly as `git worktree list` shows them. Anything that is not a worktree of the session's repository is refused with the list of the ones that are; it is not a way to index an arbitrary directory.
+- **Every response says which checkout answered.** The last text item of each result is `{"meta": {"workspaceRoot", "branch", "head", "dirtyFiles", "source", "catalogScannedAt"}}`. The tool's own result (the first item) keeps its shape. If `meta.workspaceRoot` is not the checkout you are editing, the answer is not about your changes.
+- **Each checkout has its own catalog, config and one file watcher**, created when the checkout is first asked about. The session's checkout stays loaded; up to three others are kept, least recently used first out, and a removed worktree is dropped. A worktree with no `.atlas-ui.json` or `.env` of its own (when those are untracked) uses the configured checkout's.
+- **`server_info`** lists the session's checkout, why it was chosen, and the repository's worktrees (`roots`).
+
+### Browser tools and worktrees
+
+A dev server serves one checkout. A browser tool reads routes, components and endpoints from the answering checkout's source and renders whatever the dev server serves, so the two can be different versions of the code. The server does not guess:
+
+- Every browser result's `meta` carries `devServer: { url, servedFrom, pid }`: the checkout the process listening on that port runs from (found with `lsof`; macOS and Linux).
+- When that is not the answering checkout, `meta.warning` starts with **`MIXED CHECKOUTS`** and names both. When it cannot tell (nothing identifiable on the port, a proxy or container, no `lsof`) and the checkout was chosen by the session's worktree or by `root` / `baseUrl`, the warning says it could not tell.
+- **`baseUrl`** (browser tools and `server_info`) drives another local dev server for that call: `"baseUrl": "http://localhost:5174"`. Loopback origins only (`localhost`, `127.0.0.1`, `[::1]`); a path or another host is refused, because the browser carries the configured login to wherever it is pointed. Each base URL has its own browser session and sign-in. Screenshots are written under the answering checkout's `outputDir`.
+
+So, to check a worktree's change in the browser: start that worktree's dev server on a free port and pass `baseUrl` (plus `root`, unless the session already runs in that worktree).
 
 ## Configuration
 
@@ -239,7 +259,7 @@ Traces the full data path: component → composable/hook/store → service → a
 A whole shell page traces to hundreds of chains, so a result above ~20k characters comes back as `mode: "summary"` — `allEndpoints` (complete), `chainCount`, per-owner counts and the services/adapters on the path; pass `summary: false` for every chain. An empty trace carries `resolved: true` and a `reason`, so "traced, nothing fetched" never looks like "not found" (`found: false`).
 
 ### `server_info`
-Which code is answering, against what: version, git sha + dirty flag of the atlas-ui install, build time vs this process's start (`build.stale` means the running server is older than the build on disk — reconnect the MCP), the workspace and effective config, catalog size / `lastScanned` / `unscannedDirs`, login state per profile with **who each profile signs in as** (`account`: the login email resolved from config/env, and the app's own user, roles and impersonation as last read from storage, with `observedAt`), and a dev-server probe (status + `<title>`). `refresh: true` reloads the **whole** `.atlas-ui.json` and rescans without a restart.
+Which code is answering, against what: the checkout (`checkout`: root, branch, commit, uncommitted files, why it was chosen) and the repository's worktrees (`roots`), version, git sha + dirty flag of the atlas-ui install, build time vs this process's start (`build.stale` means the running server is older than the build on disk — reconnect the MCP), the workspace and effective config, catalog size / `lastScanned` / `unscannedDirs`, login state per profile with **who each profile signs in as** (`account`: the login email resolved from config/env, and the app's own user, roles and impersonation as last read from storage, with `observedAt`), and a dev-server probe (status + `<title>`). `refresh: true` reloads the **whole** `.atlas-ui.json` and rescans without a restart.
 
 > **Name collisions:** `get_component_detail`, `get_component_props`, `get_hook_detail`, `get_dependency_chain`, and `get_data_flow` resolve a name that matches several files only when one candidate is clearly meant — an exact-case primary name beats a camelCase file alias, and the component tools prefer the single renderable candidate — and then list the others under `alsoMatched`. Otherwise they return `{ ambiguous: true, candidates: [...] }`; re-call with `file` (a path substring). The same node reached twice (name + case-only alias) is never reported as ambiguous.
 >
@@ -254,7 +274,7 @@ Powered by Playwright/Chromium. They require your dev server to be running and d
 - **Preflight.** Each runtime call first GETs `devServerUrl`; an unreachable server or a 5xx fails fast without launching Chromium, and every runtime error ends with what the dev server answered (`[dev server GET http://… → 200 "My App"]`).
 - **Navigation settles on a quiet window**, not `networkidle`: `load`, then a bounded window (≤10 s) with no short-lived request in flight. SSE / websocket streams, long-polls and `browser.idleIgnore` URLs never hold it open, so an app with a realtime stream doesn't burn a 30 s timeout per call. `waitUntil` (`quiet` | `load` | `domcontentloaded` | `networkidle`) overrides it; a stalled wait lists the requests still in flight.
 - **A fresh page per call**, in the same browser context: cookies, localStorage and IndexedDB carry over, `sessionStorage` (where many SPAs keep their token) is carried from one page to the next, and a previous call's open modal can't swallow this call's clicks.
-- **Per call:** `viewport {width,height}` (that call only), `loginAs` (a `browser.profiles` role, own context), on `check_page` / `render_component` a read-only `measure: [selectors]`, and on `check_page` / `render_component` / `verify_data_flow` / `capture_flow` **`mockApi`** — API stubs for that call only (see [Stubbing the API](#stubbing-the-api-mockapi)).
+- **Per call:** `root` and `baseUrl` (another worktree, another local dev server; see [Browser tools and worktrees](#browser-tools-and-worktrees)), `viewport {width,height}` (that call only), `loginAs` (a `browser.profiles` role, own context), on `check_page` / `render_component` a read-only `measure: [selectors]`, and on `check_page` / `render_component` / `verify_data_flow` / `capture_flow` **`mockApi`** — API stubs for that call only (see [Stubbing the API](#stubbing-the-api-mockapi)).
 - **Response bodies on request:** `captureBodies: [path patterns]` on the same four tools puts the response body of the API calls you name on their `apiCalls` entry (see [Reading response bodies](#reading-response-bodies-capturebodies)). Off unless passed.
 - **Every result says who the browser was signed in as** (`signedInAs`, see [below](#who-the-browser-is-signed-in-as-signedinas)), so "I see different data than the preview" can be ruled in or out as a different account.
 - **One call at a time.** Calls to one server share one browser, so they queue: a call waits for the one in progress (two agents driving the same server used to close each other's page), and one that waits longer than `browser.busyTimeoutMs` (default 120 s) fails with "the browser is busy", naming the call that holds it.
@@ -420,7 +440,7 @@ Add a `browser` block to `.atlas-ui.json` (all fields optional — these are the
 
 | Field | What it does |
 |-------|-------------|
-| `devServerUrl` | Base URL of your running app. The MCP assumes the dev server is already up. |
+| `devServerUrl` | Base URL of your running app. The MCP assumes the dev server is already up. A call can drive another local dev server with `baseUrl`. |
 | `headless` | Run Chromium headless (default `true`). Set `false` to watch it drive. |
 | `viewport` | Screenshot dimensions. |
 | `outputDir` | Where screenshots/videos are written (relative to your project, git-ignored). |
