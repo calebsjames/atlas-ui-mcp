@@ -176,3 +176,28 @@ function fromSection(c: ViewContainer, section: Section): SectionReveal {
       `(keyed on ${c.selector}); drive the UI to reach it.`,
   };
 }
+
+/**
+ * The valid section ids closest to one that does not exist: an id that
+ * contains what was asked (or the reverse), then ids sharing a word with it.
+ * Plural and singular count as the same word. Best first, at most three.
+ */
+export function closestSections(asked: string, valid: string[]): string[] {
+  const norm = (v: string) => v.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const words = (v: string) => norm(v).split(" ").filter(Boolean).map((w) => (w.length > 3 ? w.replace(/s$/, "") : w));
+  const a = norm(asked);
+  const aWords = new Set(words(asked));
+  if (!a) return [];
+  const scored: Array<{ id: string; score: number }> = [];
+  for (const id of valid) {
+    const v = norm(id);
+    const vWords = words(id);
+    const shared = vWords.filter((w) => aWords.has(w)).length;
+    let score = 0;
+    if (v.replace(/ /g, "") === a.replace(/ /g, "")) score = 100;
+    else if (v.includes(a) || a.includes(v)) score = 50 + shared;
+    else if (shared) score = 10 * shared - (vWords.length - shared);
+    if (score > 0) scored.push({ id, score });
+  }
+  return scored.sort((x, y) => y.score - x.score).slice(0, 3).map((s) => s.id);
+}

@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
-import { planSectionReveal } from "./sectionReveal.js";
+import { planSectionReveal, closestSections } from "./sectionReveal.js";
+import { revealOnRoute } from "./resolveRoute.js";
+import { CacheManager } from "../cache/cacheManager.js";
 
 /**
  * The reveal engine turns a section (named by child component or by id) into a
@@ -136,4 +138,43 @@ test("a target that names no section returns null", async () => {
     assert.equal(await planSectionReveal(p, "HomeShell", { child: "NoSuchThing" }), null);
     assert.equal(await planSectionReveal("/does/not/exist.vue", "X", { child: "A" }), null);
   });
+});
+
+test("an unknown section id names the closest valid ones before the full list", async () => {
+  const valid = ["View Orders", "All Orders", "Order Imports", "Suppliers", "Reports"];
+  assert.deepEqual(closestSections("Orders", valid), ["View Orders", "All Orders", "Order Imports"]);
+  assert.deepEqual(closestSections("supplier", valid), ["Suppliers"]);
+  assert.deepEqual(closestSections("view-orders", valid)[0], "View Orders");
+  assert.deepEqual(closestSections("Billing", valid), [], "nothing close: no guess");
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "atlas-section-dym-"));
+  try {
+    const file = path.join(dir, "ShellPage.vue");
+    await fs.writeFile(
+      file,
+      `<template><div>
+        <OrdersList v-if="currentView === 'View Orders'" />
+        <SupplierList v-if="currentView === 'Suppliers'" />
+      </div></template>
+      <script setup>
+      import { ref } from 'vue';
+      import { useRoute } from 'vue-router';
+      const currentView = ref(useRoute().query.view || 'View Orders');
+      </script>`
+    );
+    const cache = new CacheManager();
+    const page = { name: "ShellPage", path: file, relativePath: "src/views/ShellPage.vue", category: "page", architectureLayer: "page" as const, lastModified: 0 };
+    cache.setCatalog({ components: [page], categories: {}, totalCount: 1, lastScanned: 0 });
+    const route = { path: "/shell", component: "ShellPage", isProtected: true, isDynamic: false };
+    await assert.rejects(
+      revealOnRoute(route as never, "http://localhost:5173/shell", { sectionId: "Orders" }, cache),
+      /No section "Orders" on ShellPage \(\/shell\)\. Did you mean "View Orders"\? Valid sections: "View Orders", "Suppliers"/
+    );
+    await assert.rejects(
+      revealOnRoute(route as never, "http://localhost:5173/shell", { sectionId: "Billing" }, cache),
+      (e: Error) => /No section "Billing"/.test(e.message) && !/Did you mean/.test(e.message)
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

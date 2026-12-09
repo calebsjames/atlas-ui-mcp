@@ -76,6 +76,8 @@
   login: the server did not answer, it refused the sign-in (with the status),
   the browser blocked the call (CORS, naming the origin to allow), or nothing
   was submitted. New `login.successTimeoutMs` (default 15000).
+- **An unknown `section`** listed every valid id with no hint. The error now
+  leads with the closest ones ("Did you mean …?").
 
 ## 3.2.0 — 2026-12-08
 

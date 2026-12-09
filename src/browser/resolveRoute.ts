@@ -12,7 +12,7 @@ import {
   ROUTE_OWNER_LAYERS,
 } from "../tools/shared.js";
 import { captureFlowSkeleton, planMountPath, type MountHop } from "./mountPath.js";
-import { listSectionIds, listSections, planSectionReveal } from "./sectionReveal.js";
+import { listSectionIds, closestSections, listSections, planSectionReveal } from "./sectionReveal.js";
 import { toAbsoluteUrl } from "../util.js";
 
 /** The signed-in account a route's id segments can be filled from (BrowserSession.accountContext). */
@@ -326,9 +326,12 @@ export async function revealOnRoute(
   if (!plan) {
     if (target.sectionId == null) return { url };
     const valid = await listSectionIds(page.path, page.name);
+    const close = closestSections(target.sectionId, valid);
     throw new Error(
       valid.length
-        ? `No section "${target.sectionId}" on ${page.name} (${match.path}). Valid sections: ` +
+        ? `No section "${target.sectionId}" on ${page.name} (${match.path}). ` +
+            (close.length ? `Did you mean ${close.map((c) => JSON.stringify(c)).join(" or ")}? ` : "") +
+            "Valid sections: " +
             valid.map((v) => JSON.stringify(v)).join(", ") +
             ". Ids match case- and whitespace-insensitively; see get_section_map."
         : `${page.name} (${match.path}) has no statically detected sections, so section ` +
