@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.3.0 — 2026-12-09
+
+### Added
+
+- **Call log.** Every tool call appends one JSON line to
+  `~/.atlas/calls/atlas-ui-<YYYY-MM>.jsonl` (`ATLAS_CALL_LOG_DIR` moves it,
+  `ATLAS_CALL_LOG=off` disables it): start time, tool, argument names, the
+  arguments cut at 400 characters, duration, `ok` / `error`, result length,
+  `empty` (the call succeeded and found nothing; derived per tool, `null`
+  where the result does not say), and the checkout and branch that answered.
+  Credential-like keys, text typed by `fill` / `select` actions and mocked
+  response bodies are redacted first; results and login configuration are
+  never written. Local file only; a write failure never affects the call.
+  See README → Call log.
+
 ## 3.2.0 — 2026-12-08
 
 ECS-983 below, plus ECS-715 and ECS-619 (unreleased until now).

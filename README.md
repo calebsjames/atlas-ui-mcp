@@ -486,6 +486,18 @@ Ending on the login page is not a signal when the call asked for the app's root 
 
 > **SPA note:** each call gets a fresh page, but `sessionStorage` is snapshotted when a page is retired (and right after login) and seeded into the next page on the app's origin, so a token kept there survives. A failed login reports the URL and `<title>` it stopped on and saves a screenshot.
 
+## Call log
+
+The server appends one JSON line per tool call to a local file, so "which tools are used, which fail, which find nothing, and against which checkout" can be answered from data. Nothing is sent anywhere.
+
+- **Where:** `~/.atlas/calls/atlas-ui-<YYYY-MM>.jsonl` (UTC month; the directory is created on first use). Set `ATLAS_CALL_LOG_DIR` to write somewhere else.
+- **Off:** set `ATLAS_CALL_LOG=off` in the server's environment.
+- **What a line holds:** `ts` (start time), `server`, `version`, `tool`, `argKeys` (sorted top-level argument names), `args` (the arguments as JSON, cut at 400 characters), `durationMs`, `ok`, `error` (first 300 characters, only when not ok: a thrown error, an `isError` result, or a result whose body is `{error: …}`), `resultChars`, `empty`, `targetRoot` (the checkout that answered), `branch`, `cwd`, `pid`.
+- **`empty`** is `true` when the call succeeded and found nothing (no usages, no match, `found: false`), `false` when it found something, and `null` for tools whose result has no such reading (the browser tools, `server_info`, `compare_implementations`) or when the shape does not say.
+- **What is never written:** results (only their length), screenshots, the login configuration, and from the arguments: any value under a credential-like key (`password`, `token`, `secret`, `authorization`, `cookie`, `apiKey`, …), the `text` of `fill` / `select` actions, and mocked response bodies and headers (`json`, `body`, `headers`). Those values are replaced by `[redacted]` before the 400-character cut.
+
+A failure to write the log (read-only home, full disk) is ignored and never affects the call.
+
 ## License
 
 [MIT](LICENSE) — free for any use, modification, and redistribution. Contributions welcome.

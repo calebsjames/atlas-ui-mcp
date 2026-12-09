@@ -18,6 +18,8 @@ import { BrowserSession } from "./browser/session.js";
 import { CATALOG_TOOLS } from "./server/toolDefs.catalog.js";
 import { BROWSER_TOOLS } from "./server/toolDefs.browser.js";
 import { dispatchToolCall, type ToolContext } from "./server/dispatch.js";
+import { withCallLog } from "./server/callLog.js";
+import { checkoutGitInfo } from "./root/gitInfo.js";
 
 // Get workspace root from env, CLI arg, or fall back to parent of mcp-server directory
 const __filename = fileURLToPath(import.meta.url);
@@ -75,7 +77,15 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }))
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const { name, arguments: args } = request.params;
-  return dispatchToolCall(name, args, ctx);
+  return withCallLog(
+    {
+      tool: name,
+      args,
+      version: VERSION,
+      answeredBy: () => ({ targetRoot: WORKSPACE_ROOT, branch: checkoutGitInfo(WORKSPACE_ROOT).branch }),
+    },
+    () => dispatchToolCall(name, args, ctx)
+  );
 });
 
 // Start server
