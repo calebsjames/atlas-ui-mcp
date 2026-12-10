@@ -16,6 +16,7 @@ import { mismatchWarning } from "./meta.js";
 import { listWorktrees, resolveRootArg, resolveSessionRoot } from "../root/rootResolver.js";
 import { devServerCheckout, normalizeBaseUrl } from "../root/listener.js";
 import { ComponentScanner } from "../scanner/componentScanner.js";
+import { BrowserSession } from "../browser/session.js";
 
 /**
  * The server was started with one fixed workspace path, the main checkout's,
@@ -247,6 +248,36 @@ test("a worktree with no .env signs in with the main checkout's, whichever path 
     delete process.env.T_ROOTS_LOGIN_EMAIL;
     fs.rmSync(path.join(main, ".env"), { force: true });
     await registry.closeAll();
+  }
+});
+
+test("a browser session with a call in flight is never closed to make room for another baseUrl", async () => {
+  const original = BrowserSession.prototype.close;
+  const closed: string[] = [];
+  BrowserSession.prototype.close = async function (this: BrowserSession) {
+    closed.push(this.baseUrl);
+    return original.call(this);
+  };
+  const registry = registryFor(main);
+  const url = (n: number) => `http://localhost:${5300 + n}`;
+  try {
+    // Two calls in flight on two extra dev servers (the cap), then a third and a fourth arrive.
+    const a = await registry.acquire(undefined, url(1));
+    const b = await registry.acquire(undefined, url(2));
+    const c = await registry.acquire(undefined, url(3));
+    assert.deepEqual(closed, [], "nothing in use is closed");
+    assert.equal(a.ctx.browser.baseUrl, url(1));
+    assert.equal((await registry.acquire(undefined, url(1))).ctx.browser, a.ctx.browser, "the running call's session is still the session");
+
+    b.release();
+    c.release();
+    const d = await registry.acquire(undefined, url(4));
+    assert.deepEqual(closed, [url(2), url(3)], "idle sessions make room, oldest first; the busy one stays");
+    assert.equal(d.ctx.browser.baseUrl, url(4));
+    assert.equal(a.ctx.workspaceRoot, main);
+  } finally {
+    await registry.closeAll();
+    BrowserSession.prototype.close = original;
   }
 });
 

@@ -44,6 +44,8 @@ interface Workspace {
   stopWatching: (() => void) | null;
   /** One browser session per dev-server origin; "" is the configured `browser.devServerUrl`. */
   browsers: Map<string, BrowserSession>;
+  /** Calls in flight per browser session (same keys as `browsers`). */
+  browserUse: Map<string, number>;
   lastUsed: number;
   inFlight: number;
 }
@@ -92,11 +94,14 @@ export class WorkspaceRegistry {
     const ws = await this.workspaceFor(root, source);
     ws.lastUsed = Date.now();
     ws.inFlight++;
+    // Counted before the session is chosen, so making room for it can never close it.
+    ws.browserUse.set(override, (ws.browserUse.get(override) ?? 0) + 1);
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
       ws.inFlight--;
+      ws.browserUse.set(override, Math.max(0, (ws.browserUse.get(override) ?? 1) - 1));
       ws.lastUsed = Date.now();
       void this.evictIdle();
     };
@@ -155,6 +160,7 @@ export class WorkspaceRegistry {
       root,
       stopWatching: null,
       browsers,
+      browserUse: new Map(),
       lastUsed: Date.now(),
       inFlight: 0,
       ctx: {
@@ -199,11 +205,19 @@ export class WorkspaceRegistry {
   private withBrowser(ws: Workspace, origin: string): ToolContext {
     let browser = ws.browsers.get(origin);
     if (!browser) {
+      // Make room by closing the least recently used extra session that no
+      // call is using. A session with a call in flight is never closed: that
+      // call would fail with "page, context or browser has been closed". When
+      // every extra session is busy the cap is exceeded until one is free.
       const extras = [...ws.browsers.keys()].filter((k) => k !== "");
-      if (extras.length >= MAX_EXTRA_BROWSERS) {
-        const oldest = extras[0];
-        void ws.browsers.get(oldest)?.close().catch(() => {});
-        ws.browsers.delete(oldest);
+      let over = extras.length - MAX_EXTRA_BROWSERS + 1;
+      for (const key of extras) {
+        if (over <= 0) break;
+        if ((ws.browserUse.get(key) ?? 0) > 0) continue;
+        void ws.browsers.get(key)?.close().catch(() => {});
+        ws.browsers.delete(key);
+        ws.browserUse.delete(key);
+        over--;
       }
       browser = new BrowserSession(ws.root, ws.ctx.browserConfig, origin);
       ws.browsers.set(origin, browser);

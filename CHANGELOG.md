@@ -78,6 +78,10 @@
   was submitted. New `login.successTimeoutMs` (default 15000).
 - **An unknown `section`** listed every valid id with no hint. The error now
   leads with the closest ones ("Did you mean …?").
+- A per-call `baseUrl` beyond the two extra browser sessions a checkout
+  keeps no longer closes a session that has a call in flight (it would fail
+  with "page, context or browser has been closed"); only idle sessions make
+  room.
 
 ## 3.2.0 — 2026-12-08
 
