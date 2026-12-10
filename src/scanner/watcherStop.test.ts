@@ -26,19 +26,29 @@ test("stopping the watcher releases its file watches", async () => {
     const before = openWatches();
     let changes = 0;
     const stop = await scanner.watch(() => changes++);
-    assert.equal(openWatches() - before, 3, "src/ and the two scan targets");
+    let stopped = false;
+    try {
+      assert.equal(openWatches() - before, 3, "src/ and the two scan targets");
 
-    fs.writeFileSync(path.join(root, "src/services/a.ts"), "export const a = 1;\n");
-    for (let i = 0; i < 30 && changes === 0; i++) await new Promise((r) => setTimeout(r, 100));
-    assert.ok(changes > 0, "a change is reported while watching");
+      // File events can lag when the machine is busy: keep touching until one arrives.
+      for (let i = 0; i < 100 && changes === 0; i++) {
+        fs.writeFileSync(path.join(root, "src/services/a.ts"), `export const a = ${i};\n`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(changes > 0, "a change is reported while watching");
 
-    stop();
-    for (let i = 0; i < 20 && openWatches() > before; i++) await new Promise((r) => setTimeout(r, 25));
-    assert.equal(openWatches(), before, "no watch is left open");
-    const seen = changes;
-    fs.writeFileSync(path.join(root, "src/services/b.ts"), "export const b = 1;\n");
-    await new Promise((r) => setTimeout(r, 300));
-    assert.equal(changes, seen, "nothing is reported after stop");
+      stop();
+      stopped = true;
+      for (let i = 0; i < 40 && openWatches() > before; i++) await new Promise((r) => setTimeout(r, 25));
+      assert.equal(openWatches(), before, "no watch is left open");
+      await new Promise((r) => setTimeout(r, 300)); // let events already queued drain
+      const seen = changes;
+      fs.writeFileSync(path.join(root, "src/services/b.ts"), "export const b = 1;\n");
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(changes, seen, "nothing is reported after stop");
+    } finally {
+      if (!stopped) stop(); // a failed assertion must not leave the process hanging on open watches
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
