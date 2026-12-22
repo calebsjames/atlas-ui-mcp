@@ -81,6 +81,25 @@ export function compileBodyPatterns(raw: unknown): CompiledBodyPattern[] {
   return out;
 }
 
+/** Most observed API paths an unmatched-pattern warning lists. */
+export const MAX_OBSERVED_PATHS = 20;
+
+/** The distinct `METHOD /path` API calls among `requests` (query dropped), first MAX_OBSERVED_PATHS, and how many there were. */
+function observedApiPaths(requests: NetworkEntry[]): { list: string[]; total: number } {
+  const seen = new Set<string>();
+  for (const r of requests) {
+    if (!isApiRequest(r)) continue;
+    let p: string;
+    try {
+      p = new URL(r.url).pathname;
+    } catch {
+      continue;
+    }
+    seen.add(`${r.method} ${p}`);
+  }
+  return { list: [...seen].slice(0, MAX_OBSERVED_PATHS), total: seen.size };
+}
+
 /**
  * One call's body capture: decides which responses to read, shortens and
  * budgets what it keeps, and reports what each pattern matched.
@@ -158,10 +177,16 @@ export class BodyCapture {
     const omitted = requests.filter((r) => r.responseBody?.omitted).length;
     const truncated = new Set(requests.map((r) => r.responseBody).filter((b) => b?.truncated)).size;
     const warnings: string[] = [];
-    if (unmatched.length) {
+    // What the page did call, so the right pattern can be picked without a second call.
+    const observed = unmatched.length ? observedApiPaths(requests) : undefined;
+    if (unmatched.length && observed) {
       warnings.push(
         `${unmatched.length} pattern(s) matched no API call: ${unmatched.map((u) => u.pattern).join(", ")}. ` +
-          'Use the path apiCalls shows (an API base prefix needs "**/" or the full path), and check the action that fetches it ran.'
+          'Use the path apiCalls shows (an API base prefix needs "**/" or the full path), and check the action that fetches it ran. ' +
+          (observed.total
+            ? `API calls observed${observed.total > observed.list.length ? ` (first ${observed.list.length} of ${observed.total})` : ""}: ` +
+              `${observed.list.join(", ")}.`
+            : "No API call was observed during this call.")
       );
     }
     if (omitted) warnings.push(`${omitted} matching response(s) carry no body — see each entry's responseBody.omitted.`);
@@ -172,6 +197,7 @@ export class BodyCapture {
       limits: { perBodyChars: MAX_BODY_CHARS, perCallChars: MAX_CALL_BODY_CHARS, perCallBodies: MAX_BODIES_PER_CALL },
       ...(truncated ? { truncated } : {}),
       ...(unmatched.length ? { unmatched } : {}),
+      ...(observed?.list.length ? { observed: observed.list } : {}),
       ...(warnings.length ? { warning: warnings.join(" ") } : {}),
     };
   }

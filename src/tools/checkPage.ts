@@ -3,7 +3,7 @@ import type { RouteMapEntry } from "./getRouteMap.js";
 import { captureResponse, diagnostics, type McpContentResult } from "../browser/response.js";
 import { toAbsoluteUrl } from "../util.js";
 import type { WaitUntil } from "../browser/quiet.js";
-import type { ApiMock } from "../browser/types.js";
+import type { ApiMock, MeasureSpec } from "../browser/types.js";
 import { publicUrlCheck } from "../browser/resolveRoute.js";
 
 /**
@@ -20,7 +20,8 @@ export async function checkPage(
     public?: boolean;
     loginAs?: string;
     viewport?: { width: number; height: number };
-    measure?: string[];
+    measure?: MeasureSpec[];
+    measureProperties?: string[];
     mockApi?: ApiMock[];
     captureBodies?: string[];
   },
@@ -41,6 +42,7 @@ export async function checkPage(
     loginAs: args.loginAs,
     viewport: args.viewport,
     measure: args.measure,
+    measureProperties: args.measureProperties,
     mockApi: args.mockApi,
     captureBodies: args.captureBodies,
   });

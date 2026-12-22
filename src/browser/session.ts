@@ -16,7 +16,7 @@ import type {
   ResolvedFlowStep,
   SignedInAs,
 } from "./types.js";
-import { describeAction, runAction, toApiCalls, type ActionContext } from "./actions.js";
+import { describeAction, measureTargets, runAction, toApiCalls, type ActionContext } from "./actions.js";
 import { compileMocks, MockRouter } from "./mockApi.js";
 import { BodyCapture, compileBodyPatterns, MAX_BODY_READ_BYTES } from "./captureBodies.js";
 import { describeUser, extractIdentity, loginAccount, readStorageEntries, type ExtractedIdentity } from "./identity.js";
@@ -1059,6 +1059,7 @@ export class BrowserSession {
     // Validate stubs before any browser work, so a typo fails fast.
     const router = mockRouter(opts.mockApi, this.workspaceRoot);
     const bodies = bodyCapture(opts.captureBodies);
+    const measures = measureTargets(opts.measure, opts.measureProperties);
     const { page, diag, profile } = await this.ensurePage({
       requireAuth: opts.requireAuth !== false,
       loginAs: opts.loginAs,
@@ -1071,7 +1072,7 @@ export class BrowserSession {
     try {
       if (router) await router.install(page, (req) => this.markMocked(diag, req));
       diag.bodyCapture = bodies ?? null;
-      return await this.captureOnPage(page, diag, profile, url, opts, router, bodies);
+      return await this.captureOnPage(page, diag, profile, url, opts, router, bodies, measures);
     } finally {
       diag.bodyCapture = null;
       await router?.uninstall();
@@ -1085,7 +1086,8 @@ export class BrowserSession {
     url: string,
     opts: CaptureOptions,
     router: MockRouter | undefined,
-    bodies: BodyCapture | undefined
+    bodies: BodyCapture | undefined,
+    measures: ReturnType<typeof measureTargets>
   ): Promise<CaptureResult> {
     // Record buffer positions so we report only THIS call's diagnostics, not
     // everything accumulated on the shared page since login.
@@ -1128,9 +1130,9 @@ export class BrowserSession {
 
     if (opts.settleMs) await page.waitForTimeout(opts.settleMs);
     // Read-only measurements requested for the settled page (check_page / render_component `measure`).
-    for (const selector of opts.measure ?? []) {
-      const out = await runAction(page, { type: "measure", selector }).catch((err) => {
-        actionError ??= `measure ${selector}: ${errMessage(err)}`;
+    for (const target of measures) {
+      const out = await runAction(page, { type: "measure", ...target }).catch((err) => {
+        actionError ??= `measure ${target.selector}: ${errMessage(err)}`;
         return undefined;
       });
       if (out?.measurement) measurements.push(out.measurement);

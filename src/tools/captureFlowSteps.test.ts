@@ -44,7 +44,10 @@ async function harness() {
   cache.setCatalog(catalog);
   const scanner = { scan: async () => catalog } as unknown as ComponentScanner;
   const routeAnalyzer = {
-    analyzeRoutes: async () => [{ path: "/home", component: "HomePage", isProtected: true, isDynamic: false }],
+    analyzeRoutes: async () => [
+      { path: "/home", component: "HomePage", isProtected: true, isDynamic: false },
+      { path: "/ghost", component: "GhostPage", isProtected: true, isDynamic: false },
+    ],
   } as unknown as RouteAnalyzer;
 
   const seen: any[] = [];
@@ -52,7 +55,7 @@ async function harness() {
     seen.push(...steps);
     return steps.map((s) => ({
       label: s.label, url: s.url, title: "", performed: [], consoleErrors: [], pageErrors: [],
-      failedRequests: [], requestCount: 0, apiCalls: [], clean: true,
+      failedRequests: [], requestCount: 0, apiCalls: [], clean: true, ...(s.warning ? { warning: s.warning } : {}),
     }));
   };
   const session = {
@@ -102,6 +105,21 @@ test("a section-only first step says it needs a page", async () => {
   const h = await harness();
   try {
     await assert.rejects(h.run([{ section: "Customers" }]), /section.*(page|navigation)/i);
+  } finally {
+    await fs.rm(h.dir, { recursive: true, force: true });
+  }
+});
+
+// ECS-1213: a routed page whose component is not in the catalog dropped the step's `section` without a word.
+test("a section of a page the catalog does not hold is a step warning, not a silent default view", async () => {
+  const h = await harness();
+  try {
+    for (const step of [{ route: "/ghost", section: "Customers" }, { url: "/ghost", section: "Customers" }]) {
+      const res = await h.run([step]);
+      const body = JSON.parse((res.content[0] as { text: string }).text);
+      assert.match(body.steps[0].warning, /^Section "Customers" of GhostPage could not be revealed.*not found in the catalog/, JSON.stringify(step));
+      assert.match(body.warnings[0], /^Step 1: Section "Customers"/);
+    }
   } finally {
     await fs.rm(h.dir, { recursive: true, force: true });
   }

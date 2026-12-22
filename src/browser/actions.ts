@@ -1,5 +1,5 @@
 import type { FileChooser, Locator, Page } from "playwright";
-import type { ApiCall, FlowAction, Measurement, NetworkEntry } from "./types.js";
+import type { ApiCall, FlowAction, Measurement, MeasureSpec, NetworkEntry } from "./types.js";
 import { isApiRequest } from "./network.js";
 import { resolveUploadFiles } from "./upload.js";
 
@@ -529,6 +529,43 @@ function rankContainer(
   return { tier, why, size: el.getElementsByTagName("*").length, describe };
 }
 
+/**
+ * check_page / render_component `measure` → one target per entry. An entry is
+ * a selector, or `{selector, properties}`; `measureProperties` applies to the
+ * entries that name no properties of their own. Throws on a malformed entry,
+ * so a typo is an error and not a measurement with the default styles.
+ */
+export function measureTargets(
+  measure: unknown,
+  measureProperties?: unknown
+): Array<{ selector: string; properties?: string[] }> {
+  const props = (v: unknown, where: string): string[] | undefined => {
+    if (v == null) return undefined;
+    const list = typeof v === "string" ? [v] : v;
+    if (!Array.isArray(list) || list.some((p) => typeof p !== "string" || !p.trim())) {
+      throw new Error(`${where} must be a list of CSS property names, e.g. ["background-color", "padding-left"].`);
+    }
+    return list.length ? list.map((p: string) => p.trim()) : undefined;
+  };
+  const shared = props(measureProperties, "measureProperties");
+  if (measure == null) {
+    if (shared) throw new Error("measureProperties needs `measure`: the selectors whose computed styles to read.");
+    return [];
+  }
+  const entries = typeof measure === "string" || !Array.isArray(measure) ? [measure] : measure;
+  return entries.map((entry, i) => {
+    const spec = (typeof entry === "string" ? { selector: entry } : entry) as { selector?: unknown; properties?: unknown } | null;
+    if (!spec || typeof spec !== "object" || typeof spec.selector !== "string" || !spec.selector.trim()) {
+      throw new Error(
+        `measure[${i}] must be a selector or {selector, properties}, e.g. "#save" or ` +
+          '{"selector": "#save", "properties": ["background-color"]}.'
+      );
+    }
+    const own = props(spec.properties, `measure[${i}].properties`) ?? shared;
+    return { selector: spec.selector, ...(own ? { properties: own } : {}) };
+  });
+}
+
 const DEFAULT_MEASURE_STYLES = ["display", "position", "overflow-x", "overflow-y", "z-index", "font-size"];
 const MAX_MEASURED = 10;
 
@@ -674,11 +711,14 @@ function describeActionLine(a: FlowAction, detail?: string): string {
  */
 export function toApiCalls(requests: NetworkEntry[]): ApiCall[] {
   const MAX_PER_SLICE = 30;
+  // One path polled with an ever-changing query must not fill the list.
+  const MAX_QUERIES_PER_PATH = 5;
   const seen = new Set<string>();
+  const perPath = new Map<string, number>();
   // Calls whose body was asked for (`captureBodies`) are kept apart from the
-  // dedupe-and-cap above: they dedupe by method + path + query, a repeat with
-  // a DIFFERENT body is kept too, and they never count against (or get cut
-  // by) the 30-call cap — a requested body is not lost to a chatty step.
+  // dedupe-and-cap above: a repeat with a DIFFERENT body is kept too, and
+  // they never count against (or get cut by) the 30-call cap — a requested
+  // body is not lost to a chatty step.
   const lastBody = new Map<string, unknown>();
   let plain = 0;
   let withBody = 0;
@@ -687,19 +727,27 @@ export function toApiCalls(requests: NetworkEntry[]): ApiCall[] {
     if (!isApiRequest(r)) continue;
     const p = toPathname(r.url);
     const key = r.method + " " + p;
-    const call = { method: r.method, path: p, status: r.status, ...bodyFields(r), ...(r.mocked ? { mocked: true } : {}) };
+    // The query string rides on its own field, so what was sent
+    // (`?needsAttention=true`) can be read off the entry; `path` stays bare.
+    const query = toSearch(r.url);
+    const call = {
+      method: r.method, path: p, status: r.status, ...(query ? { query } : {}),
+      ...bodyFields(r), ...(r.mocked ? { mocked: true } : {}),
+    };
     if (r.responseBody) {
-      const query = toSearch(r.url);
       const bodyKey = key + query;
       const prev = lastBody.get(bodyKey);
       if (prev === r.responseBody || (prev && r.responseBody.omitted) || withBody >= MAX_PER_SLICE) continue;
       lastBody.set(bodyKey, r.responseBody);
       withBody++;
-      out.push({ ...call, ...(query ? { query } : {}), responseBody: r.responseBody });
+      out.push({ ...call, responseBody: r.responseBody });
       continue;
     }
-    if (seen.has(key) || plain >= MAX_PER_SLICE) continue;
-    seen.add(key);
+    // Deduped by method + path + query: the same path with another query is another call.
+    const variants = perPath.get(key) ?? 0;
+    if (seen.has(key + query) || variants >= MAX_QUERIES_PER_PATH || plain >= MAX_PER_SLICE) continue;
+    seen.add(key + query);
+    perPath.set(key, variants + 1);
     plain++;
     out.push(call);
   }

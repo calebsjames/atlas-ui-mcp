@@ -63,6 +63,8 @@ export interface BodyCaptureReport {
   truncated?: number;
   /** Patterns no API call matched, with observed calls that look like near misses. */
   unmatched?: Array<{ pattern: string; nearMisses?: string[] }>;
+  /** With `unmatched`: the API calls the page did make (`METHOD /path`, deduplicated, first 20), to pick a pattern from. */
+  observed?: string[];
   warning?: string;
 }
 
@@ -147,8 +149,10 @@ export interface CaptureOptions {
   isPublicUrl?: (url: string) => boolean;
   /** Viewport for this call only. */
   viewport?: { width: number; height: number };
-  /** Selectors to measure (read-only) after load/actions/settle. */
-  measure?: string[];
+  /** What to measure (read-only) after load/actions/settle: a selector, or a selector with its own computed-style `properties`. */
+  measure?: MeasureSpec[];
+  /** Computed-style properties for every `measure` entry that names none (default: the action's default set). */
+  measureProperties?: string[];
   /** API stubs for THIS call only (see ApiMock); removed when the call ends. */
   mockApi?: ApiMock[];
   /**
@@ -307,6 +311,9 @@ export interface FlowAction {
   revealOf?: { section: string; inferred?: boolean };
 }
 
+/** One `measure` entry of check_page / render_component: a selector, or a selector with the computed styles to read. */
+export type MeasureSpec = string | { selector: string; properties?: string[] };
+
 /** What a read-only `measure` action reports for one selector. */
 export interface Measurement {
   selector: string;
@@ -401,7 +408,7 @@ export interface FlowStepResult {
 /** An observed API call, reduced to what matters for source-vs-runtime checks. */
 export interface ApiCall {
   method: string;
-  /** URL pathname only — query string is intentionally dropped. */
+  /** URL pathname only — the query string is on `query`, so matching a path never has to strip it. */
   path: string;
   status?: number;
   /** Response size in bytes, so payload-level assertions don't need curl. */
@@ -414,7 +421,7 @@ export interface ApiCall {
   totalCount?: number;
   /** Fulfilled by a `mockApi` stub, not the real API. */
   mocked?: boolean;
-  /** The query string (with "?") of a call that carries `responseBody` — bodies differ by query. */
+  /** The call's query string, with its "?" (`?needsAttention=true&page=2`). Absent when the URL has none. */
   query?: string;
   /** The response body, when the call's `captureBodies` matched this call. */
   responseBody?: CapturedBody;
