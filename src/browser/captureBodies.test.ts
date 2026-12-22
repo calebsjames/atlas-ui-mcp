@@ -291,6 +291,11 @@ test("check_page and capture_flow take captureBodies through dispatch; without i
     assert.ok(plainFlow.out.steps[0].apiCalls.every((c: any) => c.responseBody === undefined));
     assert.equal(plainFlow.out.steps[0].apiCalls.length, 30);
 
+    // ECS-1213: check_page's measure takes the computed styles to read (`properties` is an alias of `measureProperties`).
+    const measured = await call("check_page", { url: "/", public: true, measure: ["body", { selector: "html", properties: ["display"] }], properties: ["margin-top"] });
+    assert.ok(!measured.res.isError, measured.res.content[0].text);
+    assert.deepEqual(measured.out.measurements.map((m: any) => Object.keys(m.elements[0].styles)), [["margin-top"], ["display"]]);
+
     const bad = await call("check_page", { url: "/", public: true, captureBodies: "/api/small" });
     assert.ok(bad.res.isError);
     assert.match(bad.res.content[0].text!, /captureBodies must be an array of path patterns/);
@@ -299,4 +304,59 @@ test("check_page and capture_flow take captureBodies through dispatch; without i
     await fx.close();
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+/**
+ * ECS-1213: an `apiCalls` entry was {method, path, status} with the query
+ * string dropped, so a call could not show that `needsAttention=true` was
+ * sent; and an unmatched captureBodies pattern (`** /orders*` (no space) against
+ * `/orders/paginated/overview`) did not say what the page had called.
+ */
+test("every apiCalls entry carries its query string; path stays the bare pathname", () => {
+  const entry = (url: string, method = "GET"): NetworkEntry => ({ url, method, resourceType: "fetch", status: 200 });
+  const calls = toApiCalls([
+    entry("http://a/orders/paginated/overview?needsAttention=true&page=1"),
+    entry("http://a/orders/paginated/overview?needsAttention=true&page=1"),
+    entry("http://a/orders/paginated/overview?page=2"),
+    entry("http://a/me"),
+    ...Array.from({ length: 40 }, (_, i) => entry(`http://a/poll?t=${i}`)),
+  ]);
+  assert.deepEqual(calls.slice(0, 3), [
+    { method: "GET", path: "/orders/paginated/overview", status: 200, query: "?needsAttention=true&page=1" },
+    { method: "GET", path: "/orders/paginated/overview", status: 200, query: "?page=2" },
+    { method: "GET", path: "/me", status: 200 },
+  ]);
+  assert.ok(!("query" in calls[2]), "no query, no field");
+  assert.equal(calls.filter((c) => c.path === "/poll").length, 5, "a path polled with a changing query does not fill the list");
+});
+
+test("an unmatched captureBodies pattern lists the API paths that were observed, deduplicated and capped", () => {
+  const entry = (url: string, method = "GET", resourceType = "fetch"): NetworkEntry => ({ url, method, resourceType, status: 200 });
+  const requests = [
+    entry("http://a/app.js", "GET", "script"),
+    entry("http://a/orders/paginated/overview?page=1"),
+    entry("http://a/orders/paginated/overview?page=2"),
+    entry("http://a/users/me"),
+    entry("http://a/users/me", "PATCH"),
+  ];
+  const capture = new BodyCapture(compileBodyPatterns(["**/orders*", "/users/me"]));
+  for (const r of requests) capture.wants(r);
+  const report = capture.report(requests);
+  assert.deepEqual(report.unmatched?.map((u) => u.pattern), ["**/orders*"]);
+  assert.deepEqual(report.observed, ["GET /orders/paginated/overview", "GET /users/me", "PATCH /users/me"]);
+  assert.match(report.warning ?? "", /1 pattern\(s\) matched no API call: \*\*\/orders\*\. .*API calls observed: GET \/orders\/paginated\/overview, GET \/users\/me, PATCH \/users\/me\./);
+
+  // Capped, and says so.
+  const many = Array.from({ length: 45 }, (_, i) => entry(`http://a/api/n/${i}`));
+  const capped = new BodyCapture(compileBodyPatterns(["/api/never"])).report(many);
+  assert.equal(capped.observed?.length, 20);
+  assert.match(capped.warning ?? "", /API calls observed \(first 20 of 45\): GET \/api\/n\/0, /);
+
+  // Nothing called at all, and nothing unmatched.
+  const none = new BodyCapture(compileBodyPatterns(["/api/never"])).report([]);
+  assert.equal(none.observed, undefined);
+  assert.match(none.warning ?? "", /No API call was observed during this call\./);
+  const hit = new BodyCapture(compileBodyPatterns(["/users/me"]));
+  hit.wants(requests[3]);
+  assert.equal(hit.report(requests).observed, undefined, "no unmatched pattern, no list");
 });

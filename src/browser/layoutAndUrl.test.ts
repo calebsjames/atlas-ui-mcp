@@ -6,6 +6,7 @@ import os from "os";
 import path from "path";
 import type { AddressInfo, Socket } from "net";
 import { BrowserSession } from "./session.js";
+import { measureTargets } from "./actions.js";
 import type { BrowserConfig } from "../types.js";
 import type { Measurement } from "./types.js";
 
@@ -32,6 +33,7 @@ const PAGES: Record<string, string> = {
   "/clip-scroller": `<!doctype html><title>scroller</title><style>html{overflow-x:hidden}body{margin:0}
     .drawer{position:absolute;top:0;left:100%;width:300px;height:10px}</style>
     <div style="overflow-x:auto;width:200px"><div style="width:1500px">wide in its own scroller</div></div><div class="drawer"></div>`,
+  "/styled": `<!doctype html><title>styled</title><button id="save" style="background-color:rgb(1, 2, 3);border-radius:7px">Save</button><p class="note" style="color:rgb(9, 8, 7)">n</p>`,
   "/plain-wide": `<!doctype html><title>wide</title><style>body{margin:0}</style><div style="width:2000px">wide</div>`,
   "/resize": `<!doctype html><title>resize</title><div id="box" style="height:10px;width:400px;background:red"></div><script>
     // Like an app's debounced window-size composable: the re-render lands 150 ms after the resize event.
@@ -123,4 +125,35 @@ test("a measure after a step's viewport change sees the new layout", async () =>
     const widths = flow.steps.map((s) => [s.measurements![0].page.viewportWidth, s.measurements![0].elements[0].width]);
     assert.deepEqual(widths, [[1000, 400], [390, 100], [768, 400]]);
   });
+});
+
+/**
+ * ECS-1213: check_page / render_component `measure` took selectors only and
+ * returned the default computed styles, so a call asking about
+ * background-color got display / position / overflow back and no hint.
+ */
+test("capture's measure reads the computed styles it is asked for, per entry or for all entries", async () => {
+  await withSession(async ({ session, base }) => {
+    const plain = await session.capture(`${base}/styled`, { requireAuth: false, measure: ["#save"] });
+    assert.deepEqual(Object.keys(plain.measurements![0].elements[0].styles), ["display", "position", "overflow-x", "overflow-y", "z-index", "font-size"], "a bare selector keeps the default set");
+
+    const r = await session.capture(`${base}/styled`, {
+      requireAuth: false,
+      measure: [{ selector: "#save", properties: ["background-color"] }, ".note"],
+      measureProperties: ["color", "border-radius"],
+    });
+    assert.equal(r.actionError, undefined);
+    assert.deepEqual(r.measurements!.map((m) => m.selector), ["#save", ".note"]);
+    assert.deepEqual(r.measurements![0].elements[0].styles, { "background-color": "rgb(1, 2, 3)" }, "an entry's own properties win");
+    assert.deepEqual(r.measurements![1].elements[0].styles, { color: "rgb(9, 8, 7)", "border-radius": "0px" }, "measureProperties covers entries that name none");
+  });
+});
+
+test("measure entries are validated before any browser work", () => {
+  assert.deepEqual(measureTargets(undefined), []);
+  assert.deepEqual(measureTargets(["#a", { selector: ".b", properties: ["color"] }]), [{ selector: "#a" }, { selector: ".b", properties: ["color"] }]);
+  assert.deepEqual(measureTargets("#a", "color"), [{ selector: "#a", properties: ["color"] }], "a lone string is one entry");
+  assert.throws(() => measureTargets([{ properties: ["color"] }]), /measure\[0\] must be a selector or \{selector, properties\}/);
+  assert.throws(() => measureTargets(["#a"], [1]), /measureProperties must be a list of CSS property names/);
+  assert.throws(() => measureTargets(undefined, ["color"]), /measureProperties needs `measure`/);
 });

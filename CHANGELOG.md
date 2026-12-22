@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### ECS-1213 — a `section` on a concrete route, computed styles from `check_page`, query strings in `apiCalls`
+
+- **`capture_flow` dropped a step's `section` when its `route` was a concrete
+  path.** `{ route: "/prescriber/7f3a…", section: "Remote Kits" }` matches no
+  route pattern (`/prescriber/:id`), so it was opened as an unmapped route
+  and the section was ignored: no reveal clicks, no warning, the default
+  section on screen, and the next action timed out. The same step with
+  `url`, with the pattern as `route`, or `render_component` on a component
+  inside the section, did reveal it. A concrete path is now matched to its
+  route and its `section` revealed with the same clicks (rail, then tab);
+  `render_component`'s `route` takes the same path. A later `section`-only
+  step also knows the page.
+  - A `section` on a route that is in no route map is an error saying so
+    (as it already was for `url`).
+  - A `section` of a routed page whose component the catalog does not hold
+    is a step `warning`; it was dropped silently.
+- **`check_page` / `render_component` `measure` reads the computed styles you
+  name.** It took selectors only and returned display, position, overflow,
+  z-index and font-size whatever was asked. An entry may now be
+  `{selector, properties}`, and `measureProperties: [...]` applies to every
+  entry that names none (alias `properties`). A bare selector list works as
+  before. A malformed entry is an error before the browser starts.
+- **Each `apiCalls` entry carries `query`**, the call's query string
+  (`"?needsAttention=true"`), when it has one; `path` is unchanged. The list
+  now dedupes by method + path + query, at most 5 queries per path, still 30
+  calls.
+- **An unmatched `captureBodies` pattern lists what was called.** The warning
+  ends with the API calls the page did make (`METHOD /path`, deduplicated,
+  first 20), also as `captureBodies.observed`, so `**/orders*` against
+  `/orders/paginated/overview` is corrected without a second call.
+
 ## 3.3.0 — 2026-12-09
 
 ### Added

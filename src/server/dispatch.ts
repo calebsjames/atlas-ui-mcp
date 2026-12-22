@@ -5,7 +5,7 @@ import type { RouteAnalyzer } from "../analyzer/routeAnalyzer.js";
 import type { BrowserSession } from "../browser/session.js";
 import type { ArchitectureLayer, BrowserConfig, ProjectConfig } from "../types.js";
 import type { WaitUntil } from "../browser/quiet.js";
-import type { ApiMock } from "../browser/types.js";
+import type { ApiMock, MeasureSpec } from "../browser/types.js";
 import { compactContent, serializeResult } from "./serialize.js";
 import { describeProbe } from "../browser/preflight.js";
 import { listAllComponents } from "../tools/listAllComponents.js";
@@ -82,6 +82,7 @@ function requireStringArg(args: ToolArgs, key: string): string {
 const NAME_ALIASES = ["component", "componentName", "symbol", "hook", "target"];
 const MOCK_ALIASES = ["mocks", "mock", "stubs", "apiMocks", "mockApis"];
 const BODY_ALIASES = ["captureBody", "bodies", "responseBodies", "includeBodies", "captureResponses"];
+const MEASURE_PROPS_ALIASES = ["properties", "measureStyles", "styles", "computedStyles"];
 const ARG_ALIASES: Record<string, Record<string, string[]>> = {
   get_component_detail: { name: NAME_ALIASES, file: ["filePath"] },
   find_component_usages: { name: NAME_ALIASES, file: ["filePath"] },
@@ -90,9 +91,9 @@ const ARG_ALIASES: Record<string, Record<string, string[]>> = {
   get_data_flow: { name: NAME_ALIASES, file: ["filePath"] },
   verify_data_flow: { name: NAME_ALIASES, file: ["filePath"], mockApi: MOCK_ALIASES, captureBodies: BODY_ALIASES },
   get_component_props: { name: NAME_ALIASES, componentPath: ["path", "filePath"] },
-  render_component: { component: ["name", "componentName"], mockApi: MOCK_ALIASES, captureBodies: BODY_ALIASES },
+  render_component: { component: ["name", "componentName"], mockApi: MOCK_ALIASES, captureBodies: BODY_ALIASES, measureProperties: MEASURE_PROPS_ALIASES },
   inspect_rendered_page: { component: ["name", "componentName"] },
-  check_page: { url: ["route", "path", "href"], mockApi: MOCK_ALIASES, captureBodies: BODY_ALIASES },
+  check_page: { url: ["route", "path", "href"], mockApi: MOCK_ALIASES, captureBodies: BODY_ALIASES, measureProperties: MEASURE_PROPS_ALIASES },
   search_components: { query: ["q", "name", "search", "term"] },
   find_similar_components: { description: ["query", "q", "text"] },
   whats_affected: { files: ["file", "paths"] },
@@ -234,7 +235,8 @@ const HANDLERS: Record<string, ToolHandler> = {
         file: args?.file as string | undefined,
         loginAs: args?.loginAs as string | undefined,
         viewport: args?.viewport as { width: number; height: number } | undefined,
-        measure: args?.measure as string[] | undefined,
+        measure: args?.measure as MeasureSpec[] | undefined,
+        measureProperties: args?.measureProperties as string[] | undefined,
         mockApi: args?.mockApi as ApiMock[] | undefined,
         captureBodies: args?.captureBodies as string[] | undefined,
       },
@@ -251,7 +253,8 @@ const HANDLERS: Record<string, ToolHandler> = {
         public: args?.public as boolean | undefined,
         loginAs: args?.loginAs as string | undefined,
         viewport: args?.viewport as { width: number; height: number } | undefined,
-        measure: args?.measure as string[] | undefined,
+        measure: args?.measure as MeasureSpec[] | undefined,
+        measureProperties: args?.measureProperties as string[] | undefined,
         mockApi: args?.mockApi as ApiMock[] | undefined,
         captureBodies: args?.captureBodies as string[] | undefined,
       },

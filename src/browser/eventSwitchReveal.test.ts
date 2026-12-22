@@ -229,3 +229,90 @@ test("capture_flow: a section that cannot be revealed is a warning naming the se
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+// ── a concrete path given as `route` is still the page its pattern renders ──
+
+/**
+ * ECS-1213: `{ route: "/shell/7f3a…", section: "Invoices" }` (the id already
+ * filled in) matched no route PATTERN, was opened as an "unmapped route", and
+ * its `section` was dropped: no reveal clicks, no warning, the default
+ * section on screen. `{ url: … }` and `{ route: "/shell/:id" }` revealed it.
+ */
+async function staticFlow(steps: Array<Record<string, unknown>>, routes: string) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atlas-evsw-concrete-"));
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({ dependencies: { vue: "^3.5.0", "vue-router": "^4" } }),
+    "src/router/index.ts":
+      `import { createRouter, createWebHistory } from "vue-router";\n` +
+      `import Dashboard from "@/views/Dashboard.vue";\n` +
+      `export default createRouter({ history: createWebHistory(), routes: [\n${routes}\n] });\n`,
+    "src/views/Dashboard.vue": DASHBOARD,
+  };
+  for (const [rel, content] of Object.entries(files)) {
+    await fs.mkdir(path.dirname(path.join(root, rel)), { recursive: true });
+    await fs.writeFile(path.join(root, rel), content);
+  }
+  const config = await loadConfig(root);
+  let ran: ResolvedFlowStep[] = [];
+  const session = {
+    baseUrl: "http://x",
+    accountContext: async () => ({}),
+    runFlowDetailed: async (resolved: ResolvedFlowStep[]): Promise<FlowResult> => {
+      ran = resolved;
+      return {
+        steps: resolved.map((s) => ({
+          label: s.label, url: s.url, finalUrl: s.url, title: "", performed: [], consoleErrors: [], pageErrors: [],
+          failedRequests: [], requestCount: 0, apiCalls: [], clean: true, ...(s.warning ? { warning: s.warning } : {}),
+        })),
+        signedInAs: { profile: "default", loginConfigured: false, loggedIn: false, summary: "" } as FlowResult["signedInAs"],
+      };
+    },
+  } as unknown as BrowserSession;
+  try {
+    const res = await captureFlow(
+      { steps: steps as never },
+      session, new RouteAnalyzer(root, config), new ComponentScanner(root, config), new CacheManager(), {}
+    );
+    return { ran, body: JSON.parse((res.content[0] as { text: string }).text) };
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+
+test("capture_flow: a concrete path as `route` reveals its section with the same clicks as the pattern, the url and the component", async () => {
+  const clicks = [labelTextSelector("Projects"), labelTextSelector("Invoices")];
+  const { ran, body } = await staticFlow(
+    [
+      { route: "/shell/7f3a-11", section: "Invoices" },
+      { route: "/shell/:id", params: { id: "7f3a-11" }, section: "Invoices" },
+      { url: "/shell/7f3a-11", section: "Invoices" },
+      { component: "Dashboard", params: { id: "7f3a-11" }, section: "Invoices" },
+      { route: "shell/7f3a-11?from=mail", section: "invoices" },
+      { section: "Drafts" },
+    ],
+    `  { path: "/shell/:id", component: Dashboard },`
+  );
+  for (const i of [0, 1, 2, 3]) {
+    assert.equal(ran[i].url, "http://x/shell/7f3a-11", `step ${i + 1}`);
+    assert.deepEqual(ran[i].actions?.map((a) => a.selector), clicks, `step ${i + 1} runs the reveal clicks`);
+    assert.equal(ran[i].actions?.[0].revealOf?.section, "Invoices");
+  }
+  assert.equal(ran[4].url, "http://x/shell/7f3a-11?from=mail", "the path is opened as given");
+  assert.deepEqual(ran[4].actions?.map((a) => a.selector), clicks);
+  // The flow knows which page a concrete route opened: a section-only step reveals on it.
+  assert.deepEqual(ran[5].actions?.map((a) => a.selector), [labelTextSelector("Projects"), labelTextSelector("Drafts")]);
+  assert.equal(body.warnings, undefined, JSON.stringify(body.warnings));
+});
+
+test("capture_flow: a `section` on a route no route map entry matches is an error, never a silent default view", async () => {
+  const routes = `  { path: "/shell/:id", component: Dashboard },`;
+  await assert.rejects(
+    staticFlow([{ route: "/elsewhere/7f3a-11", section: "Invoices" }], routes),
+    /Can't reveal section "Invoices": route \/elsewhere\/7f3a-11 matches no route in the route map/
+  );
+  // Without a section an unmapped path is still opened as given.
+  const { ran } = await staticFlow([{ route: "/elsewhere/7f3a-11" }], routes);
+  assert.equal(ran[0].url, "http://x/elsewhere/7f3a-11");
+  // An unknown section of a concrete path names the valid ones, like the pattern does.
+  await assert.rejects(staticFlow([{ route: "/shell/7f3a-11", section: "Nope" }], routes), /No section "Nope" on Dashboard.*Valid sections: "Overview"/);
+});

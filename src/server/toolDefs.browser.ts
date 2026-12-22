@@ -110,8 +110,8 @@ const CAPTURE_BODIES_SCHEMA = {
     "A JSON body over the cap is shortened but stays valid JSON with the real shape (long arrays keep their first rows, long strings their head) and carries " +
     "`truncated: true`, `originalBytes` and `truncation` (what was cut, by JSON path, e.g. \"$.items: kept 3 of 1578 rows\"). Values under token/password/secret-like keys and JWTs " +
     'are replaced with "[redacted]" (`redacted`: how many). A body that is not returned says why in `responseBody.omitted` (binary, empty, budget used up). ' +
-    "A body-carrying entry also has `query` when the URL had one, and is never dropped by the 30-call cap on `apiCalls`. The result's `captureBodies` reports what each pattern matched " +
-    "and `unmatched` patterns with `nearMisses`. Bodies can hold personal data: name only the calls you need.",
+    "A body-carrying entry is never dropped by the 30-call cap on `apiCalls`. The result's `captureBodies` reports what each pattern matched " +
+    "and `unmatched` patterns with `nearMisses`; when a pattern matched nothing, `observed` (and the warning) lists the API paths the page did call, so the pattern can be corrected without another call. Bodies can hold personal data: name only the calls you need.",
 };
 
 // Per-call viewport and login identity, shared by every runtime tool.
@@ -129,9 +129,33 @@ const LOGIN_AS_SCHEMA = {
 };
 const MEASURE_SCHEMA = {
   type: "array",
+  items: {
+    anyOf: [
+      { type: "string", description: "A selector (CSS or a Playwright engine)." },
+      {
+        type: "object",
+        properties: {
+          selector: { type: "string" },
+          properties: {
+            type: "array",
+            items: { type: "string" },
+            description: 'Computed-style properties to read for this selector, e.g. ["background-color", "padding-left"].',
+          },
+        },
+        required: ["selector"],
+      },
+    ],
+  },
+  description:
+    "Selectors to MEASURE (read-only) after the page settles: bounding box, scroll/client sizes, horizontal overflow, computed styles; plus page-level horizontal overflow (when html/body clip it with `overflow-x: hidden|clip`, `page.clippedX` says which and overflow means a visible element is cut off at the right edge, named in `overflowingElements`). Returned as `measurements`. " +
+    'Each entry is a selector, or `{selector, properties}` to choose the computed styles read for it: `[{"selector": ".badge", "properties": ["background-color", "color"]}]`. ' +
+    "Without `properties` (and without `measureProperties`) the styles are display, position, overflow-x/y, z-index and font-size only; named properties replace that default set.",
+};
+const MEASURE_PROPERTIES_SCHEMA = {
+  type: "array",
   items: { type: "string" },
   description:
-    "Selectors to MEASURE (read-only) after the page settles: bounding box, scroll/client sizes, horizontal overflow, default computed styles; plus page-level horizontal overflow (when html/body clip it with `overflow-x: hidden|clip`, `page.clippedX` says which and overflow means a visible element is cut off at the right edge, named in `overflowingElements`). Returned as `measurements`.",
+    'Computed-style properties to read for every `measure` entry that names none of its own, e.g. ["background-color", "border-radius"] (replaces the default display / position / overflow-x/y / z-index / font-size). Needs `measure`.',
 };
 
 // How a navigation decides it is done — shared by check_page and capture_flow.
@@ -195,6 +219,7 @@ export const BROWSER_TOOLS = [
         mockApi: MOCK_API_SCHEMA,
         captureBodies: CAPTURE_BODIES_SCHEMA,
         measure: MEASURE_SCHEMA,
+        measureProperties: MEASURE_PROPERTIES_SCHEMA,
       },
       required: [],
     },
@@ -202,7 +227,7 @@ export const BROWSER_TOOLS = [
   {
     name: "check_page",
     description:
-      "Navigate to any URL (absolute, or a path relative to the dev server) and return a screenshot plus runtime diagnostics: console errors, uncaught exceptions, and failed network calls. Optional per-call `viewport` (responsive checks), `loginAs` (another role from browser.profiles), `measure` (read-only boxes / overflow / computed styles for selectors), `mockApi` (stub API responses for this call; a stub can read its body from a file with `jsonFile`) and `captureBodies` (opt-in: the response bodies of the API calls you name, on `apiCalls[].responseBody`). `signedInAs` reports which account the browser used (login email + the app's own user, roles, impersonation). If the session had expired, the call signs in again once and retries; the result then carries `reloggedIn: true` and `reloginReason`. If the login works but the page still looks signed out (typically a role without access to those calls), the result comes back complete with `stillSignedOut: true` and a `warning`, and that session does not sign in again for it until reset_login. The 'did my change break anything' workhorse — call it after editing to confirm the page still renders clean. Requires the dev server to be running.",
+      "Navigate to any URL (absolute, or a path relative to the dev server) and return a screenshot plus runtime diagnostics: console errors, uncaught exceptions, and failed network calls. Optional per-call `viewport` (responsive checks), `loginAs` (another role from browser.profiles), `measure` (read-only boxes / overflow / computed styles for selectors; name the styles to read, e.g. background-color, with `measureProperties` or a `{selector, properties}` entry — otherwise only a default set is returned), `mockApi` (stub API responses for this call; a stub can read its body from a file with `jsonFile`) and `captureBodies` (opt-in: the response bodies of the API calls you name, on `apiCalls[].responseBody`). `signedInAs` reports which account the browser used (login email + the app's own user, roles, impersonation). If the session had expired, the call signs in again once and retries; the result then carries `reloggedIn: true` and `reloginReason`. If the login works but the page still looks signed out (typically a role without access to those calls), the result comes back complete with `stillSignedOut: true` and a `warning`, and that session does not sign in again for it until reset_login. The 'did my change break anything' workhorse — call it after editing to confirm the page still renders clean. Requires the dev server to be running.",
     inputSchema: {
       type: "object",
       properties: {
@@ -230,6 +255,7 @@ export const BROWSER_TOOLS = [
         mockApi: MOCK_API_SCHEMA,
         captureBodies: CAPTURE_BODIES_SCHEMA,
         measure: MEASURE_SCHEMA,
+        measureProperties: MEASURE_PROPERTIES_SCHEMA,
       },
       required: ["url"],
     },
@@ -283,7 +309,7 @@ export const BROWSER_TOOLS = [
   {
     name: "capture_flow",
     description:
-      "Drive a multi-step user flow against a SINGLE persistent page and screenshot each step. Each step can navigate (component/route/url/section) and/or run interactions (click, fill, select, press, check, hover, waitFor, scroll, wait, and the read-only measure) — so you can log in, fill a form, submit, and verify the next screen as one flow. Each call opens a FRESH page (auth carries over; a previous call's open modal does not); `viewport` and `loginAs` (a browser.profiles role) apply to the whole flow, and a step's `viewport` resizes mid-flow. State (cookies, form values, SPA route) carries across steps. Each step reports the API calls it triggered ({method, path, status}) so you can confirm a click actually fired its mutation. Actions include `drag` (real pointer drag: sliders, sortable lists, HTML5 drag-and-drop) and `upload` (file inputs and file-chooser buttons; a bundled JPEG/PNG/MP4 when no `files` are given). `mockApi` stubs API responses for the whole flow (e.g. an endpoint the server doesn't have yet; a stub can read its body from a file with `jsonFile`). `captureBodies` (opt-in) adds the response body of the API calls you name to each step's `apiCalls` (`responseBody`), so a stub can copy the real shape. The result's `signedInAs` says which account the browser used (login email + the app's own user, roles, impersonation). If the session had expired when the flow started, it signs in again once and restarts from its first step (`reloggedIn: true`, `reloginReason`). If the login works but the page still looks signed out (typically a role without access to those calls), the result comes back complete with `stillSignedOut: true` and a `warning`, and that session does not sign in again for it until reset_login. A click that times out on a disabled control says so and names the alternative; `within` works with Playwright-syntax selectors. Every step reports `finalUrl`, the page's location when the step ended (after a redirect, a router.replace, a click that changed the URL). A step's `section` that cannot be revealed is a step `warning` (also in the top-level `warnings`) naming the sections that can be — the step then shows the page's default section; a guessed route id is a warning too. Aggregates diagnostics into a single pass/fail; on a failed action it screenshots the broken state and stops. Calls to one server share one browser and run one at a time: a call waits for the one in progress (up to browser.busyTimeoutMs, default 120 s, then fails with \"the browser is busy\"). Requires the dev server to be running.",
+      "Drive a multi-step user flow against a SINGLE persistent page and screenshot each step. Each step can navigate (component/route/url/section) and/or run interactions (click, fill, select, press, check, hover, waitFor, scroll, wait, and the read-only measure) — so you can log in, fill a form, submit, and verify the next screen as one flow. Each call opens a FRESH page (auth carries over; a previous call's open modal does not); `viewport` and `loginAs` (a browser.profiles role) apply to the whole flow, and a step's `viewport` resizes mid-flow. State (cookies, form values, SPA route) carries across steps. Each step reports the API calls it triggered ({method, path, status}, plus `query` — the query string, e.g. `?needsAttention=true` — when the call had one) so you can confirm a click actually fired its mutation, and with which parameters. Actions include `drag` (real pointer drag: sliders, sortable lists, HTML5 drag-and-drop) and `upload` (file inputs and file-chooser buttons; a bundled JPEG/PNG/MP4 when no `files` are given). `mockApi` stubs API responses for the whole flow (e.g. an endpoint the server doesn't have yet; a stub can read its body from a file with `jsonFile`). `captureBodies` (opt-in) adds the response body of the API calls you name to each step's `apiCalls` (`responseBody`), so a stub can copy the real shape. The result's `signedInAs` says which account the browser used (login email + the app's own user, roles, impersonation). If the session had expired when the flow started, it signs in again once and restarts from its first step (`reloggedIn: true`, `reloginReason`). If the login works but the page still looks signed out (typically a role without access to those calls), the result comes back complete with `stillSignedOut: true` and a `warning`, and that session does not sign in again for it until reset_login. A click that times out on a disabled control says so and names the alternative; `within` works with Playwright-syntax selectors. Every step reports `finalUrl`, the page's location when the step ended (after a redirect, a router.replace, a click that changed the URL). A step's `section` that cannot be revealed is a step `warning` (also in the top-level `warnings`) naming the sections that can be — the step then shows the page's default section; a guessed route id is a warning too. Aggregates diagnostics into a single pass/fail; on a failed action it screenshots the broken state and stops. Calls to one server share one browser and run one at a time: a call waits for the one in progress (up to browser.busyTimeoutMs, default 120 s, then fails with \"the browser is busy\"). Requires the dev server to be running.",
     inputSchema: {
       type: "object",
       properties: {
@@ -295,7 +321,7 @@ export const BROWSER_TOOLS = [
             type: "object",
             properties: {
               component: { type: "string", description: "Catalog component name to navigate to (resolved to a URL via the route map)." },
-              route: { type: "string", description: "Route path to navigate to." },
+              route: { type: "string", description: "Route path to navigate to: a pattern from get_route_map (`/orders/:id`, filled from `params`) or a concrete path (`/orders/123`)." },
               url: { type: "string", description: "Absolute URL to navigate to." },
               section: {
                 type: "string",

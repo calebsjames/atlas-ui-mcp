@@ -107,12 +107,32 @@ export async function resolveRoute(
   const fill = filler.fill;
 
   let match: RouteMapEntry | undefined;
+  /** Set when `route` was a concrete path of a dynamic route: the URL is the caller's, not a filled pattern. */
+  let concrete: FilledPath | undefined;
   if (opts.route) {
     match =
       routes.find((r) => r.path === opts.route) ||
       // tolerate a path passed without/with a leading slash
       routes.find((r) => r.path.replace(/^\//, "") === opts.route!.replace(/^\//, ""));
+    if (!match && !opts.route.split(/[/?#]/).some((seg) => DYNAMIC_SEGMENT.test(seg))) {
+      // A concrete path (`/prescriber/7f3a…`, ids already filled in) is the
+      // page its pattern (`/prescriber/:id`) renders: opened as given, and a
+      // `section` of that page is revealed like any other. It used to count
+      // as unmapped, and the section was dropped without a word.
+      const hit = routeForUrl(opts.route, routes);
+      if (hit) {
+        match = hit.route;
+        concrete = { url: toAbsoluteUrl(opts.baseUrl, opts.route), filled: hit.params, guessed: [], fromAccount: [] };
+      }
+    }
     if (!match) {
+      if (opts.section != null) {
+        throw new Error(
+          `Can't reveal section "${opts.section}": route ${opts.route} matches no route in the route map, ` +
+            "so its sections are unknown. Pass a route from get_route_map (or the component), or drop " +
+            '"section" and reach it with click actions.'
+        );
+      }
       // Raw path the agent wants to hit directly, even if not in the catalog.
       const { url, filled, guessed, fromAccount } = await fill(opts.route);
       return {
@@ -139,7 +159,7 @@ export async function resolveRoute(
     throw new Error('Provide either "component" or "route".');
   }
 
-  const { url, filled, guessed, fromAccount } = await fill(match.path);
+  const { url, filled, guessed, fromAccount } = concrete ?? (await fill(match.path));
 
   const reveal =
     opts.section != null
@@ -321,7 +341,23 @@ export async function revealOnRoute(
   cache: CacheManager
 ): Promise<{ url: string; revealActions?: FlowAction[]; viewSection?: ResolvedRoute["viewSection"] }> {
   const page = findByLayers(cache.getByName(match.component), ROUTE_OWNER_LAYERS);
-  if (!page) return { url };
+  if (!page) {
+    if (target.sectionId == null) return { url };
+    // Asked for by id and the page's source is not in the catalog: say so, never a silent default view.
+    return {
+      url,
+      viewSection: {
+        container: match.component,
+        via: "unknown",
+        condition: "the page component's source was not found in the catalog, so its sections are unknown",
+        applied: false,
+        note:
+          `Section "${target.sectionId}" was not revealed: ${match.component} (${match.path}) was not found ` +
+          "in the component catalog, so its sections are unknown — the default view is shown.",
+        sections: [],
+      },
+    };
+  }
   const plan = await planSectionReveal(page.path, page.name, target);
   if (!plan) {
     if (target.sectionId == null) return { url };

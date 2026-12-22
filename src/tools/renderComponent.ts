@@ -6,7 +6,7 @@ import type { BrowserConfig } from "../types.js";
 import { publicUrlCheck, resolveRoute } from "../browser/resolveRoute.js";
 import { getRouteMap } from "./getRouteMap.js";
 import { captureResponse, diagnostics, type McpContentResult } from "../browser/response.js";
-import type { ApiMock } from "../browser/types.js";
+import type { ApiMock, MeasureSpec } from "../browser/types.js";
 
 /**
  * Render a catalog component (or a raw route) in the live app and screenshot it.
@@ -25,7 +25,8 @@ export async function renderComponent(
     file?: string;
     loginAs?: string;
     viewport?: { width: number; height: number };
-    measure?: string[];
+    measure?: MeasureSpec[];
+    measureProperties?: string[];
     mockApi?: ApiMock[];
     captureBodies?: string[];
   },
@@ -61,6 +62,7 @@ export async function renderComponent(
     loginAs: args.loginAs,
     viewport: args.viewport,
     measure: args.measure,
+    measureProperties: args.measureProperties,
     mockApi: args.mockApi,
     captureBodies: args.captureBodies,
     // Reveal a click-switched section (if any) after load, before the screenshot.
